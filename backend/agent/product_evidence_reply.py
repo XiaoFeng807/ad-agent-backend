@@ -5,9 +5,11 @@ from contextlib import closing
 from functools import partial
 
 from backend.agent.request_budget import ExecutionStopped
+from backend.config.config import settings
 from backend.database import database, listing_operations, product_receipt_history
 from backend.database.listing_operations import ListingNotFound
 from backend.observability import add_trace_step
+from backend.rag import product_spec_fact_reuse
 from backend.rag.product_scope import clarification_choices
 from backend.rag.product_chat_search import chunk_ids, current_scope, search
 from backend.rag.product_evidence import ReleaseConflict
@@ -65,12 +67,19 @@ def clarify_sku(user_id, scope, query, *, save_receipt, check_session, trace_id)
     return product_receipt_history.render_choices(choices)
 
 
-def validate_citations(conn, *, user_id, target, check_session, version, ids):
+def validate_citations(conn, *, user_id, target, check_session, version, ids, reuse_bucket=None,
+                       proposal=None, reused=None):
     if not current_scope(conn, user_id, target, check_session, version, ids):
         raise ExecutionStopped("product_evidence_scope_changed")
+    scope = tuple(target[key] for key in ("shop_id", "marketplace_id", "sku"))
+    if reused and not product_spec_fact_reuse.still_valid(conn, user_id, scope, reused):
+        raise ExecutionStopped("product_evidence_scope_changed")
+    if proposal:
+        product_spec_fact_reuse.remember(conn, user_id, reuse_bucket, scope, proposal)
 
 
-def reply(message, user_id, *, save_receipt, check_session, trace_id=None, cancelled=lambda: False, budget=None):
+def reply(message, user_id, *, save_receipt, check_session, trace_id=None, cancelled=lambda: False, budget=None,
+          reuse_bucket=None):
     if not user_id:
         return "请登录后查询商品资料。"
     parsed = parse_request(message)
@@ -78,12 +87,15 @@ def reply(message, user_id, *, save_receipt, check_session, trace_id=None, cance
         return _FORMAT
     shop_id, marketplace_id, sku, query = parsed
     target = {"shop_id": shop_id, "marketplace_id": marketplace_id, "sku": sku}
+    if not settings.PRODUCT_SPEC_FACT_REUSE_ENABLED:
+        reuse_bucket = None
     try:
         if sku is None:
             return clarify_sku(user_id, (shop_id, marketplace_id), query, save_receipt=save_receipt,
                                check_session=check_session, trace_id=trace_id)
         result = search(user_id, target, query,
-                        check_session=check_session, trace_id=trace_id, cancelled=cancelled, budget=budget)
+                        check_session=check_session, trace_id=trace_id, cancelled=cancelled, budget=budget,
+                        reuse_bucket=reuse_bucket)
     except ListingNotFound:
         return _SCOPE_UNAVAILABLE
     except (OSError, ReleaseConflict):
@@ -156,7 +168,10 @@ def reply(message, user_id, *, save_receipt, check_session, trace_id=None, cance
         receipt.append(deferred_missing)
     if result["evidence"] or "fact_checks" in result:
         citation_ids = chunk_ids(result["evidence"])
+        reused = result.get("reused_spec_fact")
+        proposal = product_spec_fact_reuse.proposal(result, query) if reuse_bucket and not reused else None
         validate = partial(validate_citations, user_id=user_id, target=target, check_session=check_session,
-                           version=result["version"], ids=set(citation_ids))
+                           version=result["version"], ids=set(citation_ids), reuse_bucket=reuse_bucket,
+                           proposal=proposal, reused=reused)
         save_receipt(("\n\n".join(receipt), validate, citation_ids))
     return "\n\n".join(lines)

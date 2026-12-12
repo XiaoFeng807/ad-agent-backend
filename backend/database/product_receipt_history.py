@@ -60,6 +60,12 @@ _RECEIPT = re.compile(
 )
 
 
+def source_receipt_snapshot(messages):
+    """Keep the saved source text and its position before projecting the history."""
+    return tuple((index, message["content"]) for index, message in enumerate(messages)
+                 if message["role"] == "assistant" and _LINK in message["content"])
+
+
 def _stored_heading(content, match, sources, stored):
     # A legal version can contain another heading-shaped paragraph. Match the
     # full catalog heading at the end of the text preceding the first source.

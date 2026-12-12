@@ -120,7 +120,7 @@ def _read(conn, user_id, conversation_id, name, target, windows, report=None):
     return {key: listing[key] for key in ("target", "title", "version")} if listing else None
 
 
-def publication_draft(job, inputs, artifact_id, provider, budget):
+def publication_draft(job, inputs, artifact_id, provider, budget, *, authorize_draft):
     from backend.agent import listing_inspection, listing_run
 
     spec = job["spec"]
@@ -165,6 +165,7 @@ def publication_draft(job, inputs, artifact_id, provider, budget):
         if len(grounded) < 5 or listings.missing_fact_fields({**facts, "facts": grounded}):
             gaps.append("缺少活动商品原文支持的五点或必需事实。")
         else:
+            authorize_draft()
             omissions = listing_inspection.check_fact_coverage(
                 {sku: {listing_run.CURRENT: {"result": listing},
                        listing_run.FACTS: {"result": {**facts, "facts": grounded}}}},

@@ -69,7 +69,8 @@ class _NonThinkingChat:
 
 
 def create_completion(provider, budget, *, role, step, without_memory=None,
-                      optional=False, preflight=False, sdk_max_retries=None, authorize_dispatch=None, **payload):
+                      optional=False, preflight=False, sdk_max_retries=None, authorize_dispatch=None,
+                      refresh_history=None, **payload):
     """Prepare the request, then let the caller authorize its handoff to the SDK."""
     from backend.agent.request_budget import ChatSessionInvalid, ExecutionStopped
 
@@ -83,9 +84,10 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
     if (sdk_max_retries is not None and isinstance(provider, _OpenAICompatibleProvider)
             and provider._client.max_retries != sdk_max_retries):
         completions = provider._client.with_options(max_retries=sdk_max_retries).chat.completions
+    dispatch_input = payload.copy() if refresh_history is not None and not preflight else None
+    budget_options = dict(role=role, step=step, without_memory=without_memory, optional=optional, preflight=preflight)
     if budget is not None:
-        payload = budget.prepare(payload, role=role, step=step, without_memory=without_memory,
-                                 optional=optional, preflight=preflight)
+        payload = budget.prepare(payload, **budget_options)
     if preflight:
         return None
     sdk_create = completions.create
@@ -108,6 +110,13 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
     try:
         if execution is not None:
             execution.require_session(budget.trace_id, "sdk_dispatch", **link)
+        if dispatch_input is not None:
+            messages = refresh_history(dispatch_input["messages"])
+            if messages is not dispatch_input["messages"]:
+                dispatch_input["messages"] = messages
+                if "timeout" in payload:
+                    dispatch_input["timeout"] = payload["timeout"]
+                payload = budget.prepare(dispatch_input, **budget_options) if budget is not None else dispatch_input
         response = sdk_create(**payload)
     except ChatSessionInvalid as error:
         if execution is not None:

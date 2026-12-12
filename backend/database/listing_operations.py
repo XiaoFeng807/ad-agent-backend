@@ -769,7 +769,7 @@ def group_proposals(conn, user_id, conversation_id):
     return result
 
 
-def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=False):
+def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=False, check_pending=True):
     """Read the receipt or recheck a pending action, including legacy review callers."""
     row, proposal, source = _action(conn, user_id, conversation_id, run_id, action_id)
     listing = read_listing(conn, user_id, *_key(proposal["target"]))
@@ -787,13 +787,17 @@ def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=Fal
             result["publication"] = publication
     if source.get("publication") and row["receipt_id"] is not None:
         result["review_available"] = all(_sales_visible(conn, user_id, sale) for sale in _proposal_sales(proposal))
-    if result["state"] == "pending":
+    if check_pending and result["state"] == "pending":
+        from backend.database import inspection_tasks
+
         if row["archived"]:
             result["approval_blocked"] = "工作群已归档"
         else:
             try:
                 _require_snapshot(conn, user_id, proposal, reviewed_listing=listing if conn.in_transaction else None,
                                   conversation_id=conversation_id, previous_sales=source.get("metrics"))
+                if source.get("publication") and inspection_tasks.action_superseded(conn, run_id, action_id):
+                    raise ListingConflict("listing_evidence_changed")
             except ListingSalesChanged as error:
                 result["approval_block_reason"] = {"code": error.code, "previous_units": error.previous_units,
                                                    "current_units": error.current_units}
@@ -811,6 +815,10 @@ def approve(conn, user_id, conversation_id, run_id, action_id, execution_trace_i
         raise ListingConflict("listing_group_archived")
     _require_snapshot(conn, user_id, proposal, trace_id=execution_trace_id, run_id=run_id, checkpoint="approval",
                       conversation_id=conversation_id, previous_sales=source.get("metrics"))
+    from backend.database import inspection_tasks
+
+    if source.get("publication") and inspection_tasks.action_superseded(conn, run_id, action_id):
+        raise ListingConflict("listing_evidence_changed")
     key = _key(proposal["target"])
     version = proposal["original_version"]
     bullets = _json(proposal["after_bullets"])
@@ -819,9 +827,12 @@ def approve(conn, user_id, conversation_id, run_id, action_id, execution_trace_i
     if updated.rowcount != 1:
         raise ListingConflict("listing_version_changed")
     username = conn.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()["username"]
+    receipt_id = uuid4().hex
     conn.execute("INSERT INTO listing_change_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                 (uuid4().hex, action_id, user_id, username, version + 1, bullets, execution_trace_id,
+                 (receipt_id, action_id, user_id, username, version + 1, bullets, execution_trace_id,
                   _now().astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")))
+    if source.get("publication"):
+        inspection_tasks.record_receipt(conn, run_id, action_id, receipt_id)
     return read_action(conn, user_id, conversation_id, run_id, action_id)
 
 

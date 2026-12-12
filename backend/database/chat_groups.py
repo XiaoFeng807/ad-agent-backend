@@ -408,6 +408,16 @@ class GroupRun:
     product_context: dict | None = None
     slot_acquired_ns: int | None = None
     check_progress_session: Callable | None = field(default=None, repr=False, compare=False)
+    source_receipts: tuple[tuple[int, str], ...] = field(default=(), repr=False, compare=False)
+
+    def changed_source_receipts(self, history):
+        """Reproject the admitted receipts using a fresh catalog snapshot."""
+        copies = [{"role": "assistant", "content": content} for _, content in self.source_receipts]
+        with closing(chat_storage.connect(read_only=True)) as conn:
+            conn.execute("BEGIN")
+            product_receipt_history.filter_receipts(conn, self.user_id, copies)
+        return {index: copy["content"] for (index, _), copy in zip(self.source_receipts, copies)
+                if copy["content"] != history[index]["content"]}
 
     def _entry(self, conn, kind, content, priority=1, details=None):
         return conn.execute(
@@ -557,8 +567,8 @@ def _accept(conn, user_id, conversation_id, trace_id, message, priority, *, back
     if conversation_id == _legacy_id(user_id) and len(prior) < 49:
         prior = _legacy_entries(conn, user_id, limit=49 - len(prior)) + prior
     context = [{"role": row["kind"], "content": row["content"] or "", "priority": row["priority"]} for row in prior]
-    if not mysql_diagnosis.is_mysql(conn):
-        product_receipt_history.filter_choices(conn, user_id, context)
+    source_receipts = () if mysql_diagnosis.is_mysql(conn) else product_receipt_history.source_receipt_snapshot(context)
+    product_receipt_history.filter_receipts(conn, user_id, context)
     context.append({"role": "user", "content": message, "priority": priority})
     conn.execute(
         "INSERT INTO chat_group_runs (run_id, conversation_id, trace_id, status) VALUES (?, ?, ?, 'running')",
@@ -570,7 +580,8 @@ def _accept(conn, user_id, conversation_id, trace_id, message, priority, *, back
         acquired_ns = time_ns()
         conn.execute("INSERT INTO chat_group_run_slots (run_id, user_id, acquired_ns) VALUES (?, ?, ?)",
                      (run_id, user_id, acquired_ns))
-    return GroupRun(user_id, conversation_id, run_id, trace_id, message_id, requested_at, product_context, acquired_ns), context
+    return GroupRun(user_id, conversation_id, run_id, trace_id, message_id, requested_at, product_context, acquired_ns,
+                    source_receipts=source_receipts), context
 
 
 @dataclass(frozen=True)

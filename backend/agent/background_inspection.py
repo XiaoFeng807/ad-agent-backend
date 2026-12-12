@@ -60,11 +60,15 @@ def execute(job, provider):
         if "publication" in spec:
             from backend.agent.operations_inspection import publication_draft
 
+            def authorize_draft():
+                with storage._read() as conn:
+                    storage.validate(conn, job)
+
             with storage._read() as conn:
                 inputs = storage.validate(conn, job)
             artifact_id, inputs, _ = step("publication_inputs", lambda: inputs)
             _, answer, _ = step("publication_draft", lambda: publication_draft(
-                job, inputs, artifact_id, provider, budget))
+                job, inputs, artifact_id, provider, budget, authorize_draft=authorize_draft))
             status, released = storage.finish(job, "completed", answer["content"], answer["evidence"])
             if released is not None:
                 add_trace_step(trace_id, "admission", "released", runtime_call_id=run_id,

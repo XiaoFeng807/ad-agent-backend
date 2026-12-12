@@ -1,10 +1,11 @@
 """Durable delivery of committed order and report changes to the B executor."""
 
 import json
+from contextlib import closing
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from backend.database import background_inspections as inspections, chat_groups
+from backend.database import background_inspections as inspections, chat_groups, database, inspection_tasks
 from backend.database import listing_operations as listings, order_sales, orders
 from backend.observability import add_trace_step, end_trace, start_trace
 
@@ -24,6 +25,9 @@ def upgrade_sqlite(conn):
         kind TEXT NOT NULL CHECK (kind IN ('order', 'report')), position INTEGER NOT NULL, event_id TEXT NOT NULL,
         publication_id TEXT, outcome TEXT NOT NULL, run_id TEXT REFERENCES background_inspections(run_id),
         trace_id TEXT NOT NULL, PRIMARY KEY (subscription_id, kind, position)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS inspection_task_report_cursors (
+        task_id TEXT PRIMARY KEY REFERENCES inspection_tasks(task_id), report_after INTEGER NOT NULL
     )""")
 
 
@@ -64,7 +68,7 @@ _ORDER_FEED = """FROM listing_order_sales_snapshots s JOIN order_sales_publicati
 
 
 def _work(conn):
-    return [row["subscription_id"] for row in conn.execute("""SELECT a.subscription_id
+    return [(row["subscription_id"], row["user_id"]) for row in conn.execute("""SELECT a.subscription_id,a.user_id
         FROM inspection_subscriptions a JOIN chat_groups g USING(conversation_id)
         JOIN order_shop_access o ON (o.source,o.shop_id,o.user_id)=(a.source,a.shop_id,a.user_id)
         JOIN listing_test_shops l ON (l.shop_id,l.marketplace_id,l.user_id)=(a.shop_id,a.marketplace_id,a.user_id)
@@ -199,19 +203,88 @@ def _consume(subscription_id, model):
                 "trace_id": start_trace(user_id=row["user_id"], source="automatic_listing_publication")}
 
 
+_MANUAL_REPORT = """FROM inspection_tasks t JOIN background_inspections b ON b.run_id=t.current_run_id
+    JOIN chat_groups g ON g.conversation_id=t.conversation_id AND g.user_id=t.user_id AND NOT g.archived
+    JOIN listing_test_shops l ON (l.user_id,l.shop_id,l.marketplace_id)=(t.user_id,
+      json_extract(b.spec,'$.publication.target.shop_id'),json_extract(b.spec,'$.publication.target.marketplace_id'))
+    JOIN listing_test_products p ON (p.shop_id,p.marketplace_id,p.sku)=(l.shop_id,l.marketplace_id,
+      json_extract(b.spec,'$.publication.target.sku'))
+    LEFT JOIN inspection_task_report_cursors c USING(task_id)
+    JOIN search_term_report_imports r ON r.conversation_id=t.conversation_id
+      AND r.version > max(coalesce(c.report_after,0),coalesce(json_extract(t.dependency,'$.report.version'),0))
+      AND json_extract(r.manifest,'$.shop_id')=json_extract(b.spec,'$.publication.target.shop_id')
+      AND json_extract(r.manifest,'$.marketplace')=json_extract(b.spec,'$.publication.target.marketplace_id')
+      AND json_extract(r.manifest,'$.start_date')<=json_extract(b.spec,'$.windows[3]')
+      AND json_extract(r.manifest,'$.end_date')>=json_extract(b.spec,'$.windows[2]')
+    WHERE t.state IN ('waiting_report','retryable') AND json_extract(b.spec,'$.subscription_id') IS NULL
+      AND EXISTS (SELECT 1 FROM order_shop_access o WHERE o.user_id=t.user_id
+          AND o.shop_id=json_extract(b.spec,'$.publication.target.shop_id')
+          AND o.source=json_extract(b.spec,'$.publication.snapshot.source'))"""
+
+
+def _consume_manual_report(task_id, model):
+    with chat_groups._write() as conn:
+        row = conn.execute("SELECT t.*, b.spec, r.version, r.import_id " + _MANUAL_REPORT
+                           + " AND t.task_id=? ORDER BY r.version LIMIT 1", (task_id,)).fetchone()
+        if row is None or chat_groups._running(conn, row["conversation_id"]):
+            return None
+        spec = json.loads(row["spec"])
+        scope = listings._key(spec["publication"]["target"])
+        source = spec["publication"]["snapshot"]["source"]
+        if not _visible(conn, row["user_id"], source, scope):
+            return None
+        current = _current_publication(conn, scope)
+        if not current or current["source"] != source:
+            return None
+        if conn.execute("SELECT 1 FROM order_sales_pending WHERE (shop_id,marketplace_id,sku)=(?,?,?)",
+                        scope).fetchone():
+            return None
+        record = order_sales.read_publication(conn, row["user_id"], current["publication_id"])
+        if record is None:
+            return None
+        group = chat_groups._group(conn, row["user_id"], row["conversation_id"])
+        trace_id = start_trace(user_id=row["user_id"], source="automatic_listing_publication")
+        run_id = None
+        try:
+            run_id, created = inspections._accept_publication(
+                conn, group, record["publication_id"], spec["windows"], True, model, record, trace_id, None,
+                expected_report=row["import_id"], allow_listing_proposal=spec.get("allow_listing_proposal", True))
+            outcome = "accepted" if created else "replayed"
+        except inspections.PublicationReportUnused as error:
+            outcome = str(error)
+        except BaseException:
+            end_trace(trace_id, "deferred")
+            raise
+        conn.execute("""INSERT INTO inspection_task_report_cursors VALUES (?,?)
+            ON CONFLICT(task_id) DO UPDATE SET report_after=excluded.report_after""", (task_id, row["version"]))
+        return {"task_id": task_id, "kind": "report", "position": row["version"], "event_id": row["import_id"],
+                "run_id": run_id, "outcome": outcome, "trace_id": trace_id}
+
+
 def consume(model):
     """Advance one event per eligible subscription, with B admission in the same write."""
-    with inspections._read() as conn:
-        subscriptions = _work(conn)
+    user_limit = (chat_groups.INFLIGHT_LIMITS or (0, 0))[0]
+    full_accounts = set()
     progressed = False
-    for subscription_id in subscriptions:
-        try:
-            delivery = _consume(subscription_id, model)
-        except (chat_groups.GroupNotFound, chat_groups.GroupConflict, chat_groups.GroupCapacityExceeded):
-            continue
-        if delivery:
-            progressed = True
-            trace_id = delivery.pop("trace_id")
-            add_trace_step(trace_id, "publication_delivery", delivery["outcome"], evidence=delivery)
-            end_trace(trace_id, delivery["outcome"])
+    # Each preflight gets a fresh read, including slots committed earlier in this pass.
+    with closing(database.get_db(read_only=True)) as conn:
+        manual = [tuple(row) for row in conn.execute("SELECT DISTINCT t.task_id,t.user_id " + _MANUAL_REPORT)]
+        for work, deliver in ((_work(conn), _consume), (manual, _consume_manual_report)):
+            for key, user_id in work:
+                if user_id in full_accounts:
+                    continue
+                if user_limit and conn.execute(
+                    "SELECT count(*) FROM chat_group_run_slots WHERE user_id=? AND released_ns IS NULL", (user_id,)
+                ).fetchone()[0] >= user_limit:
+                    full_accounts.add(user_id)
+                    continue
+                try:
+                    delivery = deliver(key, model)
+                except (chat_groups.GroupNotFound, chat_groups.GroupConflict, chat_groups.GroupCapacityExceeded):
+                    continue
+                if delivery:
+                    progressed = True
+                    trace_id = delivery.pop("trace_id")
+                    add_trace_step(trace_id, "publication_delivery", delivery["outcome"], evidence=delivery)
+                    end_trace(trace_id, delivery["outcome"])
     return progressed

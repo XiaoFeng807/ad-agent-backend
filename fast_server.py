@@ -890,6 +890,17 @@ def start_background_inspection(conversation_id: str, body: BackgroundInspection
     return JSONResponse({"code": 0, "data": {"run_id": run_id}}, status_code=202 if created else 200)
 
 
+@app.get("/api/chat/conversations/{conversation_id}/inspection-tasks/{task_id}")
+def read_inspection_task(conversation_id: str, task_id: str, user_id: int = Depends(authenticated_user_id)):
+    from backend.database import background_inspections
+
+    if settings.DIAGNOSIS_MYSQL_ENABLED:
+        raise HTTPException(404)
+    with group_request():
+        result = background_inspections.read_task(user_id, conversation_id, task_id)
+    return JSONResponse({"code": 0, "data": result}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/chat/conversations/{conversation_id}/background-inspections/{run_id}")
 def read_background_inspection(conversation_id: str, run_id: str, after: int = Query(0, ge=0, le=2**63-1),
                                user_id: int = Depends(authenticated_user_id)):
@@ -1503,7 +1514,8 @@ async def chat_stream_sse(request: Request):
                    if group_run is None and diagnosis is None else {}),
                 **({"listing_operations": True} if listing_mode else {}),
                 **({"product_evidence_sink": product_evidence_receipts.append,
-                    "product_evidence_session": current_session} if product_evidence_mode else {}),
+                    "product_evidence_session": current_session,
+                    "product_evidence_view_id": chat_view_id} if product_evidence_mode else {}),
             )) as stream:
                 async for chunk in iterate_in_threadpool(stream):
                     try:
@@ -1556,9 +1568,15 @@ async def chat_stream_sse(request: Request):
                         reply, validate_evidence, citation_ids = product_evidence_receipts[0]
 
                     def validate(conn):
-                        if validate_evidence is not None:
-                            validate_evidence(conn)
                         execution.require_session(trace_id, "reply_commit", connection=conn)
+                        if validate_evidence is None:
+                            return
+                        try:
+                            validate_evidence(conn)
+                        except ExecutionStopped as error:
+                            if error.code == "product_evidence_scope_changed":
+                                execution.require_session(trace_id, "reply_commit", connection=conn)
+                            raise
 
                     if group_run:
                         assistant_message_id, reply = group_run.save_reply(

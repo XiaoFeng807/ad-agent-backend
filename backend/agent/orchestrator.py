@@ -27,7 +27,7 @@ from backend.prompts.knowledge_agent import KNOWLEDGE_AGENT_PROMPT
 from backend.agent.metacognition import get_metacognition
 from backend.agent.intent_detector import intent_from_history
 from backend.agent.blackboard import Blackboard
-from backend.memory.memory_manager import compose_context
+from backend.memory.memory_manager import compose_context, short_term_from_history
 from backend.memory.conversation_memory import MemoryIsolationError, search_conversation_tool, TOOL_DEFINITION
 from backend.observability import add_trace_step, trace_tool_call
 from backend.agent.competition import Competition
@@ -291,6 +291,7 @@ class OrchestratorAgent:
         if (diagnosis is None and kwargs.get("product_evidence_sink") is not None
                 and not settings.DIAGNOSIS_MYSQL_ENABLED):
             from backend.agent import product_evidence_reply
+            from backend.rag import product_spec_fact_reuse
 
             if product_evidence_reply.requested(user_msg):
                 if budget is not None:
@@ -299,6 +300,9 @@ class OrchestratorAgent:
                     user_msg, user_id, save_receipt=kwargs["product_evidence_sink"],
                     check_session=kwargs["product_evidence_session"], trace_id=trace_id,
                     cancelled=lambda: execution is not None and not execution.active(), budget=budget,
+                    reuse_bucket=product_spec_fact_reuse.bucket(
+                        group_run.conversation_id if group_run else None, kwargs.get("product_evidence_view_id"),
+                    ),
                 )
                 if execution is not None and (code := execution.stop_code()):
                     raise ExecutionStopped(code)
@@ -444,10 +448,28 @@ class OrchestratorAgent:
             )
             for s in plan_steps:
                 plan_context += "\n  - " + s.get("agent", "?") + ": " + s.get("reason", "")
-        orchestrator_msgs[0]["content"] = (
-            prompt_template.format(memory=memory_text or "暂无历史记录") + plan_context + system_suffix
-        )
+        memory_prompt = prompt_template.format(memory=memory_text or "暂无历史记录")
+        orchestrator_msgs[0]["content"] = memory_prompt + plan_context + system_suffix
         required_system = base_prompt + system_suffix if memory_text or plan_context else None
+
+        def refresh_history(wire_messages):
+            changes = group_run.changed_source_receipts(messages)
+            if not changes:
+                return wire_messages
+            history = list(messages)
+            refreshed = list(wire_messages)
+            for index, content in changes.items():
+                history[index] = {**history[index], "content": content}
+                # The wire list starts with the system message, followed by group history in order.
+                refreshed[index + 1] = {**refreshed[index + 1], "content": content}
+            memory = compose_context(user_id, history, short_term_context=short_term_from_history(history[:-1]))
+            suffix = refreshed[0]["content"].removeprefix(memory_prompt)
+            refreshed[0] = {"role": "system", "content": prompt_template.format(memory=memory or "暂无历史记录") + suffix}
+            return refreshed
+
+        complete_with_history = complete
+        if group_run is not None and group_run.source_receipts and not weekly_review:
+            complete_with_history = partial(complete, refresh_history=refresh_history)
         # 创建共享工作区
         from backend.agent.blackboard import Blackboard
         blackboard = None if diagnosis else Blackboard()
@@ -490,7 +512,7 @@ class OrchestratorAgent:
                     home_react.trace_decision("stop", "model_budget_reserved_for_reply")
                     break
                 previous = home_react.progress_snapshot if home_react else None
-                resp = complete(
+                resp = complete_with_history(
                     step="evidence_followup" if followup else "main", messages=round_messages, tools=round_tools,
                     temperature=0.1, without_memory=round_system,
                 )
@@ -641,7 +663,7 @@ class OrchestratorAgent:
                 return home_react.finish_partial_plans(json_only=json_only)
             if home_react and (answer := home_react.finish_plan_statuses(json_only=json_only)):
                 return answer
-            final = complete(
+            final = complete_with_history(
                 step="main_summary", messages=orchestrator_msgs, temperature=0, without_memory=required_system,
             )
             reply_text = final.choices[0].message.content or ""

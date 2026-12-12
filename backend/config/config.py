@@ -58,6 +58,7 @@ class Settings(BaseSettings):
 
     PRODUCT_R4_CPU_ENABLED: bool = True
     PRODUCT_EVIDENCE_MODEL_ADMISSION_ENABLED: bool = True
+    PRODUCT_SPEC_FACT_REUSE_ENABLED: bool = True
     PRODUCT_RERANK_ENABLED: bool = False
     PRODUCT_RERANK_USER_IDS: frozenset[int] = frozenset()
     PRODUCT_RERANK_MAX_CONCURRENCY: int = Field(default=1, ge=1)

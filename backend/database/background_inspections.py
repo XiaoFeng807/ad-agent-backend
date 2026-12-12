@@ -8,8 +8,8 @@ from time import time_ns
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from backend.database import chat_groups, database, listing_operations, orders
-from backend.database.listing_evidence import publication_inputs, publication_report_basis
+from backend.database import chat_groups, database, inspection_tasks, listing_operations, orders
+from backend.database.listing_evidence import missing_report_dates, publication_inputs, publication_report_basis
 from backend.observability import add_trace_step, end_trace, start_trace
 
 
@@ -53,6 +53,9 @@ def upgrade_sqlite(conn):
     from backend.database import inspection_subscriptions
 
     inspection_subscriptions.upgrade_sqlite(conn)
+    created = inspection_tasks.upgrade_sqlite(conn)
+    if created and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='listing_change_receipts'").fetchone():
+        _restore_publication_tasks(conn)
 
 
 def _json(data):
@@ -134,6 +137,57 @@ def publication_visible(conn, user_id, publication):
             and orders.has_access(conn, user_id, publication["snapshot"]["source"], target["shop_id"]))
 
 
+def _publication_scope(publication, windows, allow_listing_proposal):
+    return _json([publication["snapshot"]["source"], publication["target"], windows, allow_listing_proposal])
+
+
+def _publication_dependency(spec, report, listing_version, document_version):
+    return {"input_sha256": spec["input_digest"], "publication_id": spec["publication"]["publication_id"],
+            "sales_version": spec["publication"]["snapshot"]["version"],
+            "report": report.get("report"), "missing_dates": missing_report_dates(report),
+            "document_version": document_version, "listing_version": listing_version}
+
+
+def _publication_state(status, dependency, action_id):
+    if action_id:
+        return "pending_approval"
+    if dependency and dependency["missing_dates"]:
+        return "waiting_report"
+    return "retryable" if status == "invalidated" else "completed"
+
+
+def _restore_publication_tasks(conn):
+    rows = conn.execute("""SELECT b.run_id,b.user_id,b.spec,b.finalized,b.generation,g.conversation_id,
+            g.status,e.details,p.action_id,c.receipt_id
+        FROM background_inspections b JOIN chat_group_runs g USING(run_id)
+        LEFT JOIN chat_group_entries e ON e.id=b.answer_id
+        LEFT JOIN listing_change_proposals p ON p.entry_id=b.answer_id
+        LEFT JOIN listing_change_receipts c USING(action_id)
+        WHERE json_type(b.spec,'$.publication')='object'
+          AND NOT EXISTS (SELECT 1 FROM inspection_task_rounds r WHERE r.run_id=b.run_id)
+        ORDER BY b.rowid""").fetchall()
+    for row in rows:
+        spec = json.loads(row["spec"])
+        scope_key = _publication_scope(spec["publication"], spec["windows"], spec.get("allow_listing_proposal", True))
+        owner, group, run_id = (row[key] for key in ("user_id", "conversation_id", "run_id"))
+        task = inspection_tasks.active(conn, owner, group, scope_key)
+        inspection_tasks.enqueue(conn, owner, group, scope_key, run_id, task)
+        if row["status"] == "running" and not row["finalized"]:
+            if row["generation"]:
+                inspection_tasks.claimed(conn, run_id)
+            continue
+        evidence = json.loads(row["details"] or "{}")
+        dependency = None
+        if report := evidence.get("publication_report"):
+            dependency = _publication_dependency(spec, report, evidence["listing"]["version"],
+                                                 evidence.get("active_document_version"))
+        state = _publication_state(row["status"], dependency, row["action_id"])
+        inspection_tasks.finish(conn, run_id, state, row["status"], _json(dependency) if dependency else None,
+                                row["action_id"])
+        if row["receipt_id"]:
+            inspection_tasks.record_receipt(conn, run_id, row["action_id"], row["receipt_id"])
+
+
 def accept_publication(user_id, conversation_id, publication_id, windows, recheck, model, reader, trace_id, request_id):
     """Bind a server publication and its actual inputs in the group admission transaction."""
     with chat_groups._write() as conn:
@@ -166,6 +220,8 @@ def _accept_publication(conn, group, publication_id, windows, recheck, model, re
     if windows[-1] >= today:
         raise listing_operations.ListingInvalid("请提供两个已结束的销量比较窗口")
     spec = {"publication": publication, "windows": windows, "statistics_date": today, "model": model}
+    scope_key = _publication_scope(publication, windows, allow_listing_proposal)
+    task = inspection_tasks.active(conn, user_id, conversation_id, scope_key)
     inputs = publication_inputs(conn, user_id, conversation_id, spec)
     if (inputs["sales"] or {}).get("order_snapshot") != publication["snapshot"]:
         raise chat_groups.GroupConflict("listing_publication_superseded")
@@ -173,8 +229,15 @@ def _accept_publication(conn, group, publication_id, windows, recheck, model, re
         report = inputs["report"]
         if (report.get("report") or {}).get("import_id") != expected_report:
             raise PublicationReportUnused("report_unused")
-        if publication_report_basis(report, None) is None:
+        if publication_report_basis(report, None) is None and (task is None or not report["coverage"]):
             raise PublicationReportUnused("report_incomplete")
+        if task and task["state"] == "waiting_report":
+            dependency = json.loads(task["dependency"])
+            previous = dependency["report"] or {}
+            if report["report"]["version"] < previous.get("version", 0):
+                raise PublicationReportUnused("report_unused")
+            if dependency["missing_dates"] == missing_report_dates(report) and dependency["missing_dates"]:
+                raise PublicationReportUnused("report_incomplete")
     spec["input_digest"] = listing_operations._digest(inputs)
     if subscription_id is not None:
         spec["subscription_id"] = subscription_id
@@ -199,6 +262,8 @@ def _accept_publication(conn, group, publication_id, windows, recheck, model, re
         target = publication["target"]
         message = f"检查已发布的商品数据 · {target['shop_id']} / {target['marketplace_id']} / {target['sku']}"
         run_id = _insert(conn, user_id, conversation_id, key, message, _json(spec), spec, now, trace_id, request_id)
+        task_id, number = inspection_tasks.enqueue(conn, user_id, conversation_id, scope_key, run_id, task)
+        emit(conn, run_id, "task_ready", task_id=task_id, round=number)
         created = True
     if allow_listing_proposal:
         conn.execute("""INSERT OR IGNORE INTO background_inspection_publications VALUES (?, ?, ?, ?, ?)""",
@@ -233,6 +298,8 @@ def read(user_id, conversation_id, run_id, after=0, *, include_answer=False):
             result["publication"] = publication
             result["windows"] = spec["windows"]
             result["input_sha256"] = spec["input_digest"]
+            if task := inspection_tasks.for_run(conn, run_id):
+                result["task_id"] = task["task_id"]
         if include_answer and row["answer_id"] is not None:
             answer = conn.execute("SELECT id, content, details FROM chat_group_entries WHERE id=?",
                                   (row["answer_id"],)).fetchone()
@@ -240,6 +307,43 @@ def read(user_id, conversation_id, run_id, after=0, *, include_answer=False):
             if not chat_groups._listing_visible(conn, user_id, details):
                 raise chat_groups.GroupNotFound
             result["answer"] = {"entry_id": f"entry:{answer['id']}", "content": answer["content"]}
+        return result
+
+
+def read_task(user_id, conversation_id, task_id):
+    with _read() as conn:
+        chat_groups._group(conn, user_id, conversation_id)
+        task = conn.execute("""SELECT t.*, b.spec, e.details FROM inspection_tasks t
+            JOIN background_inspections b ON b.run_id=t.current_run_id
+            LEFT JOIN chat_group_entries e ON e.id=b.answer_id
+            WHERE (t.user_id,t.conversation_id,t.task_id)=(?,?,?)""", (user_id, conversation_id, task_id)).fetchone()
+        if task is None:
+            raise chat_groups.GroupNotFound
+        run_id = task["current_run_id"]
+        result = {"task_id": task_id, "state": task["state"], "run_id": run_id}
+        spec = json.loads(task["spec"])
+        visible = publication_visible(conn, user_id, spec["publication"])
+        if task["action_id"]:
+            try:
+                action = listing_operations.read_action(conn, user_id, conversation_id, run_id, task["action_id"],
+                                                        check_pending=False)
+            except (listing_operations.ListingNotFound, listing_operations.ListingConflict):
+                raise chat_groups.GroupNotFound from None
+            result.update(action_id=task["action_id"], receipt=action["receipt"])
+            visible = visible and "proposal" in action
+        if not visible:
+            if result.get("receipt") is not None:
+                return result
+            raise chat_groups.GroupNotFound
+        if task["details"] and not chat_groups._listing_visible(conn, user_id, json.loads(task["details"])):
+            if result.get("receipt") is not None:
+                return result
+            raise chat_groups.GroupNotFound
+        result.update(target=spec["publication"]["target"], windows=spec["windows"], outcome=task["outcome"],
+                      dependency=json.loads(task["dependency"]) if task["dependency"] else None)
+        result["rounds"] = [dict(row) for row in conn.execute("""SELECT r.run_id,r.round,b.generation,g.status
+            FROM inspection_task_rounds r JOIN background_inspections b USING(run_id)
+            JOIN chat_group_runs g USING(run_id) WHERE r.task_id=? ORDER BY r.round""", (task_id,))]
         return result
 
 
@@ -272,6 +376,7 @@ def claim(run_id, executor_id, trace_id):
                "trace_id": trace_id, "spec": json.loads(row["spec"])}
         conn.execute("UPDATE background_inspections SET generation=?, executor_id=? WHERE run_id=?",
                      (job["generation"], executor_id, run_id))
+        inspection_tasks.claimed(conn, run_id)
         _emit_execution(conn, job, "claimed")
         return job
 
@@ -360,6 +465,8 @@ def validate(conn, job):
 
 def prepare(job, step, *, tool=None, runtime_call_id=None):
     with _write_execution(job, "prepare") as (conn, _):
+        if "publication" in job["spec"]:
+            validate(conn, job)
         row = conn.execute("""SELECT a.artifact_id, a.result FROM background_inspection_checkpoints c
                  JOIN background_inspection_artifacts a USING (artifact_id) WHERE c.run_id=? AND c.step=?""",
                            (job["run_id"], step)).fetchone()
@@ -374,6 +481,8 @@ def prepare(job, step, *, tool=None, runtime_call_id=None):
 def checkpoint(job, step, result, *, tool=None, runtime_call_id=None):
     artifact_id = uuid4().hex
     with _write_execution(job, "checkpoint") as (conn, _):
+        if "publication" in job["spec"]:
+            validate(conn, job)
         conn.execute("INSERT INTO background_inspection_artifacts VALUES (?, ?, ?, ?)",
                      (artifact_id, job["run_id"], job["generation"],
                       _json({"result": result, "tool_call_id": runtime_call_id})))
@@ -387,24 +496,32 @@ def checkpoint(job, step, result, *, tool=None, runtime_call_id=None):
 def finish(job, status, content=None, evidence=None, *, invalid=None):
     run = chat_groups.GroupRun(job["user_id"], job["conversation_id"], job["run_id"], job["trace_id"], 0)
     with _write_execution(job, "finish", cleanup=True) as (conn, current):
-        entry_id = None
+        entry_id = action_id = dependency = None
+        publication = "publication" in job["spec"]
         if current != "running":
             status = current
         else:
             if status == "completed":
-                validate(conn, job)
+                inputs = validate(conn, job)
+                if publication:
+                    dependency = _publication_dependency(job["spec"], inputs["report"], inputs["listing"]["version"],
+                                                         inputs["document_version"])
             if invalid:
                 _emit_execution(conn, job, "invalidated", items=invalid)
             if content is not None:
                 entry_id = run._entry(conn, "assistant", content, details=_json(evidence) if evidence else None)
-                if evidence and evidence.get("proposal") and "publication" in job["spec"]:
-                    listing_operations.create_group_proposal(conn, run, entry_id, evidence)
+                if evidence and evidence.get("proposal") and publication:
+                    action_id = listing_operations.create_group_proposal(conn, run, entry_id, evidence)
             run._finish(conn, status)
         released_ns = chat_groups.time_ns()
         released = conn.execute("""UPDATE chat_group_run_slots SET released_ns=?
             WHERE run_id=? AND released_ns IS NULL""", (released_ns, run.run_id)).rowcount
         conn.execute("UPDATE background_inspections SET finalized=1, answer_id=? WHERE run_id=?",
                      (entry_id, run.run_id))
+        if publication:
+            state = _publication_state(status, dependency, action_id)
+            inspection_tasks.finish(conn, run.run_id, state, status, _json(dependency) if dependency else None,
+                                    action_id)
         _emit_execution(conn, job, TERMINAL, status=status, answer_id=entry_id,
                         released_ns=released_ns if released else None)
     return status, released_ns if released else None
