@@ -214,6 +214,10 @@ def require_read(conn, request, scope):
         raise AuthorityDenied("session_invalid")
     check = getattr(authority, "check_read", None)
     if check is None:
+        # An interactive binding proves access to a complete inspection scope.
+        # It cannot answer an independent, Listing-only historical receipt check.
+        if scope.get("receipt_only"):
+            raise AuthorityUnknown("inspection_authority_unavailable")
         bind_interactive(conn, request, scope, "history_read")
         return
     try:

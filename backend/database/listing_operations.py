@@ -771,6 +771,29 @@ def _receipt(row):
             "source_trace_id": row["source_trace_id"], "approved_at": row["approved_at"]}
 
 
+def read_task_receipt(conn, user_id, conversation_id, task_id, run_id, action_id, receipt_id, target):
+    """Read only an authorized original receipt, never the proposal or its evidence."""
+    row = conn.execute("""SELECT i.state, r.receipt_id, r.action_id, r.approved_by_user_id, r.approved_by_name,
+               r.committed_version, r.committed_bullets, r.execution_trace_id, r.approved_at,
+               t.trace_id AS source_trace_id
+        FROM listing_change_receipts r
+        JOIN inspection_tasks i ON i.receipt_id=r.receipt_id AND i.action_id=r.action_id
+        JOIN listing_change_proposals p ON p.action_id=r.action_id
+        JOIN chat_group_runs t ON t.run_id=p.run_id AND t.conversation_id=p.conversation_id
+        JOIN chat_groups g ON g.conversation_id=t.conversation_id
+        JOIN background_inspections b ON b.run_id=t.run_id AND b.user_id=g.user_id
+        JOIN chat_group_entries e ON e.id=b.answer_id AND e.id=p.entry_id AND e.run_id=t.run_id
+        JOIN listing_test_shops s ON s.shop_id=p.shop_id AND s.marketplace_id=p.marketplace_id AND s.user_id=g.user_id
+        JOIN listing_test_products l ON (l.shop_id,l.marketplace_id,l.sku)=(p.shop_id,p.marketplace_id,p.sku)
+        WHERE g.user_id=? AND t.conversation_id=? AND t.run_id=? AND r.action_id=? AND r.receipt_id=?
+          AND i.task_id=? AND i.current_run_id=t.run_id AND i.state='completed'
+          AND i.user_id=g.user_id AND i.conversation_id=t.conversation_id
+          AND (p.shop_id,p.marketplace_id,p.sku)=(?,?,?) AND t.status='completed'
+          AND b.finalized=1 AND e.kind='assistant'""",
+        (user_id, conversation_id, run_id, action_id, receipt_id, task_id, *_key(target))).fetchone()
+    return {"state": row["state"], "receipt": _receipt(row)} if row is not None else None
+
+
 def _summary(row, proposal):
     receipt = _receipt(row)
     state = "approved" if receipt else "pending"

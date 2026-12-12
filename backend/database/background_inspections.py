@@ -401,51 +401,86 @@ def read(user_id, conversation_id, run_id, after=0, *, include_answer=False, cur
 
 def read_task(user_id, conversation_id, task_id, *, current_request=None):
     with _history_view() as conn:
-        chat_groups._group(conn, user_id, conversation_id)
-        task = conn.execute("""SELECT t.*, b.spec, e.details FROM inspection_tasks t
-            JOIN background_inspections b ON b.run_id=t.current_run_id
-            LEFT JOIN chat_group_entries e ON e.id=b.answer_id
+        # Establish lineage and the scope for the current reader before loading
+        # any task dependency, entry details, product content or action payload.
+        task = conn.execute("""SELECT t.current_run_id, t.action_id, t.receipt_id,
+                   json_extract(b.spec,'$.publication.target') AS target,
+                   json_extract(b.spec,'$.publication.snapshot.source') AS source,
+                   json_extract(b.spec,'$.windows') AS windows,
+                   json_extract(b.spec,'$.subscription_id') AS subscription_id,
+                   coalesce(json_extract(b.spec,'$.allow_listing_proposal'),1) AS may_propose
+            FROM inspection_tasks t
+            JOIN chat_groups g ON g.conversation_id=t.conversation_id AND g.user_id=t.user_id
+            JOIN inspection_task_rounds r ON r.task_id=t.task_id AND r.run_id=t.current_run_id
+            JOIN chat_group_runs c ON c.run_id=r.run_id AND c.conversation_id=g.conversation_id
+            JOIN background_inspections b ON b.run_id=r.run_id AND b.user_id=t.user_id
             WHERE (t.user_id,t.conversation_id,t.task_id)=(?,?,?)""", (user_id, conversation_id, task_id)).fetchone()
-        if task is None:
+        if task is None or not task["target"] or not task["source"] or not task["windows"]:
             raise chat_groups.GroupNotFound
         run_id = task["current_run_id"]
-        result = {"task_id": task_id, "state": task["state"], "run_id": run_id}
-        spec = json.loads(task["spec"])
-        visible = publication_visible(conn, user_id, spec["publication"])
-        access_error = None
-        if authority.required(conn):
+        target = json.loads(task["target"])
+        windows = json.loads(task["windows"])
+        publication = {"target": target, "snapshot": {"source": task["source"]}}
+        governed = authority.required(conn)
+        visible = True
+        if governed:
+            spec = {"publication": publication, "windows": windows, "allow_listing_proposal": task["may_propose"]}
+            if task["subscription_id"] is not None:
+                spec["subscription_id"] = task["subscription_id"]
             try:
                 authority.require_read(conn, current_request,
                                        authority.scope_for(user_id, conversation_id, spec, run_id=run_id))
-            except (authority.AuthorityDenied, authority.AuthorityUnknown) as error:
-                access_error = error
+            except authority.AuthorityDenied as error:
+                if error.reason != "authority_denied":
+                    raise
                 visible = False
+        # UNKNOWN and session errors propagate directly. Only a definite lack of
+        # full access may lead to a separate check for an existing receipt.
+        if not visible or not publication_visible(conn, user_id, publication):
+            if not task["action_id"] or not task["receipt_id"]:
+                raise chat_groups.GroupNotFound
+            if governed:
+                authority.require_read(conn, current_request, {
+                    "user_id": user_id, "conversation_id": conversation_id, "task_id": task_id,
+                    "run_id": run_id, "action_id": task["action_id"], "receipt_id": task["receipt_id"],
+                    "target": target, "receipt_only": True,
+                })
+            summary = listing_operations.read_task_receipt(
+                conn, user_id, conversation_id, task_id, run_id, task["action_id"], task["receipt_id"], target)
+            if summary is None:
+                raise chat_groups.GroupNotFound
+            return {"task_id": task_id, "run_id": run_id, "action_id": task["action_id"], **summary}
+
+        body = conn.execute("""SELECT t.state,t.outcome,t.dependency,e.details FROM inspection_tasks t
+            JOIN background_inspections b ON b.run_id=t.current_run_id
+            LEFT JOIN chat_group_entries e ON e.id=b.answer_id AND e.run_id=b.run_id
+            WHERE t.task_id=? AND t.current_run_id=? AND (t.action_id IS NULL OR EXISTS (
+                SELECT 1 FROM listing_change_proposals p
+                LEFT JOIN listing_change_receipts r ON r.action_id=p.action_id
+                WHERE p.action_id=t.action_id AND p.run_id=b.run_id AND p.entry_id=b.answer_id
+                  AND p.conversation_id=t.conversation_id AND r.receipt_id IS t.receipt_id
+                  AND (p.shop_id,p.marketplace_id,p.sku)=(?,?,?)))""",
+            (task_id, run_id, target["shop_id"], target["marketplace_id"], target["sku"])).fetchone()
+        if body is None:
+            raise chat_groups.GroupNotFound
+        result = {"task_id": task_id, "state": body["state"], "run_id": run_id}
         if task["action_id"]:
             try:
                 action = listing_operations.read_action(conn, user_id, conversation_id, run_id, task["action_id"],
                                                         check_pending=False)
             except (listing_operations.ListingNotFound, listing_operations.ListingConflict):
                 raise chat_groups.GroupNotFound from None
-            if access_error and action["receipt"] is not None:
-                receipt_scope = {
-                    "user_id": user_id, "conversation_id": conversation_id, "run_id": run_id,
-                    "target": spec["publication"]["target"], "receipt_only": True,
-                }
-                authority.require_read(conn, current_request, receipt_scope)
+            if action["target"] != target or action["receipt_id"] != task["receipt_id"]:
+                raise chat_groups.GroupNotFound
             result.update(action_id=task["action_id"], receipt=action["receipt"])
-            visible = visible and "proposal" in action
-        if not visible:
-            if result.get("receipt") is not None:
-                return result
-            if access_error is not None:
-                raise access_error
-            raise chat_groups.GroupNotFound
-        if task["details"] and not chat_groups._listing_visible(conn, user_id, json.loads(task["details"])):
+            visible = "proposal" in action
+        if not visible or (body["details"] and not chat_groups._listing_visible(
+                conn, user_id, json.loads(body["details"]))):
             if result.get("receipt") is not None:
                 return result
             raise chat_groups.GroupNotFound
-        result.update(target=spec["publication"]["target"], windows=spec["windows"], outcome=task["outcome"],
-                      dependency=json.loads(task["dependency"]) if task["dependency"] else None)
+        result.update(target=target, windows=windows, outcome=body["outcome"],
+                      dependency=json.loads(body["dependency"]) if body["dependency"] else None)
         result["rounds"] = [dict(row) for row in conn.execute("""SELECT r.run_id,r.round,b.generation,g.status
             FROM inspection_task_rounds r JOIN background_inspections b USING(run_id)
             JOIN chat_group_runs g USING(run_id) WHERE r.task_id=? ORDER BY r.round""", (task_id,))]
