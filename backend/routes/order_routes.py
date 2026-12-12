@@ -10,9 +10,10 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from backend.config.config import settings
-from backend.database import order_sales, orders
+from backend.database import order_sales, order_sync_ledger as ledger, orders
 from backend.database.database import get_db
 from backend.routes.amazon_orders import SyncError, fetch_orders
+from backend.routes.shared import optional_idempotency_key
 
 
 ShopId = Annotated[str, Path(min_length=1, max_length=128)]
@@ -47,6 +48,22 @@ def order_router(session_user):
         with closing(get_db(read_only=True)) as conn, conn:
             conn.execute("BEGIN")
             yield conn, session_user(request, conn)
+
+    @contextmanager
+    def write_session(request, source, shop_id):
+        with closing(get_db()) as conn, conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE")
+            user_id = session_user(request, conn)
+            _check_shop(conn, user_id, source, shop_id)
+            if shop_id != settings.AMAZON_ORDERS_SHOP_ID.strip():
+                raise HTTPException(404, "店铺连接不存在")
+            yield conn, user_id
+
+    def keyed_reply(request, source, shop_id, reply):
+        with read_session(request) as (conn, user_id):
+            _check_shop(conn, user_id, source, shop_id)
+        return _response(reply.data, status=reply.status, retry_after=reply.retry_after)
 
     @router.get("/shops")
     def list_shops(request: Request):
@@ -144,23 +161,48 @@ def order_router(session_user):
 
     def amazon_ingestion(request, shop_id, operation, window):
         source = orders.AMAZON
-        with read_session(request) as (conn, user_id):
-            _check_shop(conn, user_id, source, shop_id)
-        if shop_id != settings.AMAZON_ORDERS_SHOP_ID.strip():
-            raise HTTPException(404, "店铺连接不存在")
         preflight = operation == "preflight"
-        error = None
+        attempt = None
         try:
-            records, pages = fetch_orders(settings, window, preflight=preflight)
-        except SyncError as failure:
-            error = failure
-            pages = failure.pages
-        try:
-            with closing(get_db()) as conn, conn:
-                conn.execute("PRAGMA foreign_keys=ON")
-                conn.execute("BEGIN IMMEDIATE")
-                user_id = session_user(request, conn)
+            with read_session(request) as (conn, user_id):
                 _check_shop(conn, user_id, source, shop_id)
+                if shop_id != settings.AMAZON_ORDERS_SHOP_ID.strip():
+                    raise HTTPException(404, "店铺连接不存在")
+                key = None if preflight else optional_idempotency_key(request)
+                cached = ledger.peek(conn, user_id, source, shop_id, key, window) if key is not None else None
+            if cached is not None:
+                return keyed_reply(request, source, shop_id, cached)
+            if key is not None:
+                with write_session(request, source, shop_id) as (conn, user_id):
+                    claim = ledger.begin(conn, user_id, source, shop_id, key, window)
+                if isinstance(claim, ledger.Reply):
+                    return keyed_reply(request, source, shop_id, claim)
+                attempt = claim
+
+            def before_send(kind):
+                with write_session(request, source, shop_id) as (conn, _):
+                    ledger.reserve_dispatch(conn, attempt, kind)
+
+            error = None
+            try:
+                if attempt is None:
+                    records, pages = fetch_orders(settings, window, preflight=preflight)
+                else:
+                    records, pages = fetch_orders(settings, window, before_send=before_send)
+            except SyncError as failure:
+                error = failure
+                pages = failure.pages
+            if attempt is not None and error is None:
+                with write_session(request, source, shop_id) as (conn, _):
+                    ledger.note_read_finished(conn, attempt)
+
+            status, retry_after = 200, None
+            if error is not None:
+                status = {"amazon_credentials_missing": 503, "amazon_rate_limited": 429}.get(error.code, 502)
+                retry_after = error.retry_after
+            with write_session(request, source, shop_id) as (conn, user_id):
+                if attempt is not None:
+                    ledger.require_active(conn, attempt)
                 if not preflight and error is None:
                     receipt = order_sales.import_sync(conn, user_id, source, shop_id, records, window=window, pages=pages)
                 else:
@@ -168,11 +210,16 @@ def order_router(session_user):
                         conn, source, shop_id, operation, window=window, pages=pages, written=(0, 0),
                         error_code=error.code if error else None, upstream_status=error.upstream_status if error else None,
                     )
+                if attempt is not None:
+                    ledger.finish(conn, attempt, receipt, status, retry_after)
+            if attempt is not None:
+                return keyed_reply(request, source, shop_id, ledger.Reply(receipt, status, retry_after))
+        except ledger.RequestMismatch:
+            raise HTTPException(409, "同一幂等键已用于不同同步请求") from None
+        except ledger.AttemptExpired:
+            raise HTTPException(409, "同步执行代次已失效") from None
         except (SQLiteError, orders.IngestionConflict):
             raise HTTPException(503, "订单同步记录保存失败") from None
-        if error is None:
-            return _response(receipt)
-        status = {"amazon_credentials_missing": 503, "amazon_rate_limited": 429}.get(error.code, 502)
-        return _response(receipt, status=status, retry_after=error.retry_after)
+        return _response(receipt, status=status, retry_after=retry_after)
 
     return router

@@ -1,13 +1,24 @@
 """Durable delivery of committed order and report changes to the B executor."""
 
 import json
+import logging
+import sqlite3
 from contextlib import closing
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from backend.database import background_inspections as inspections, chat_groups, database, inspection_tasks
+from backend.database import inspection_authority as authority
+from backend.database import inspection_worker_health as health
 from backend.database import listing_operations as listings, order_sales, orders
 from backend.observability import add_trace_step, end_trace, start_trace
+
+
+_SCAN_PAGE = 8
+_RETRY_INTERVAL_NS = (1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000)
+_EXPECTED_DEFERRALS = (chat_groups.GroupNotFound, chat_groups.GroupConflict, chat_groups.GroupCapacityExceeded,
+                       authority.AuthorityDenied, authority.AuthorityUnknown)
+_LOGGER = logging.getLogger(__name__)
 
 
 def upgrade_sqlite(conn):
@@ -28,6 +39,12 @@ def upgrade_sqlite(conn):
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS inspection_task_report_cursors (
         task_id TEXT PRIMARY KEY REFERENCES inspection_tasks(task_id), report_after INTEGER NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS inspection_consumer_backoff (
+        kind TEXT NOT NULL CHECK (kind IN ('order', 'report', 'manual_report')),
+        consumer_id TEXT NOT NULL, position INTEGER NOT NULL, authority TEXT NOT NULL,
+        retry_after_ns INTEGER NOT NULL, failures INTEGER NOT NULL CHECK (failures BETWEEN 1 AND 4),
+        PRIMARY KEY (kind, consumer_id)
     )""")
 
 
@@ -67,20 +84,20 @@ _ORDER_FEED = """FROM listing_order_sales_snapshots s JOIN order_sales_publicati
     WHERE (s.shop_id,s.marketplace_id,s.sku,s.source)=(?,?,?,?) AND p.sequence>?"""
 
 
-def _work(conn):
-    return [(row["subscription_id"], row["user_id"]) for row in conn.execute("""SELECT a.subscription_id,a.user_id
+def _work(conn, after, through):
+    return conn.execute("""SELECT a.rowid,a.subscription_id,a.user_id
         FROM inspection_subscriptions a JOIN chat_groups g USING(conversation_id)
         JOIN order_shop_access o ON (o.source,o.shop_id,o.user_id)=(a.source,a.shop_id,a.user_id)
         JOIN listing_test_shops l ON (l.shop_id,l.marketplace_id,l.user_id)=(a.shop_id,a.marketplace_id,a.user_id)
         JOIN listing_test_products product ON (product.shop_id,product.marketplace_id,product.sku)=
             (a.shop_id,a.marketplace_id,a.sku)
-        WHERE g.user_id=a.user_id AND NOT g.archived AND (
+        WHERE a.rowid>? AND a.rowid<=? AND g.user_id=a.user_id AND NOT g.archived AND (
             EXISTS (SELECT 1 FROM listing_order_sales_snapshots s JOIN order_sales_publications p USING(snapshot_id)
                 WHERE (s.shop_id,s.marketplace_id,s.sku,s.source)=(a.shop_id,a.marketplace_id,a.sku,a.source)
                 AND p.sequence>a.order_after)
             OR EXISTS (SELECT 1 FROM search_term_report_imports r
                 WHERE r.conversation_id=a.conversation_id AND r.version>a.report_after))
-        ORDER BY a.rowid""")]
+        ORDER BY a.rowid LIMIT ?""", (after, through, _SCAN_PAGE)).fetchall()
 
 
 def _order_basis(publication, windows):
@@ -91,13 +108,17 @@ def _order_basis(publication, windows):
 
     evidence = publication["evidence"]
     series = {day: units for day, units in publication["series"].items() if included(day)}
-    coverage = sorted(day for day in evidence["coverage"]["days"] if included(day))
+    coverage = sorted(day for day in (evidence["coverage"] or {}).get("days", ()) if included(day))
     unknown = [day for day in evidence["unverified_days"] if included(day)]
-    if not (series or coverage or unknown):
+    unresolved = [day for day in evidence.get("unresolved_days", ()) if included(day)]
+    if not (series or coverage or unknown or unresolved):
         return None
     inputs = sorted(row["input_id"] for row in evidence["inputs"] if included(row["day"]))
-    return listings._digest([series, coverage, unknown, inputs, evidence["counted_statuses"],
-                             evidence["mapping"], evidence["timezone"]])
+    basis = [series, coverage, unknown, inputs, evidence["counted_statuses"],
+             evidence["mapping"], evidence["timezone"]]
+    if unresolved:
+        basis.append({day: evidence.get("unresolved_inputs", {}).get(day, []) for day in unresolved})
+    return listings._digest(basis)
 
 
 def _next_order(conn, subscription, scope):
@@ -107,7 +128,7 @@ def _next_order(conn, subscription, scope):
 
 
 def _next_report(conn, subscription):
-    return conn.execute("""SELECT version AS position,import_id AS event_id,manifest
+    return conn.execute("""SELECT version AS position,import_id AS event_id
         FROM search_term_report_imports WHERE conversation_id=? AND version>? ORDER BY version LIMIT 1""",
                         (subscription["conversation_id"], subscription["report_after"])).fetchone()
 
@@ -118,13 +139,31 @@ def _current_publication(conn, scope):
         WHERE (s.shop_id,s.marketplace_id,s.sku)=(?,?,?) ORDER BY s.version DESC LIMIT 1""", scope).fetchone()
 
 
-def _deliver(conn, subscription, group, kind, event, scope, model):
-    windows = json.loads(subscription["windows"])
+def _checked_windows(windows):
+    if not isinstance(windows, list) or len(windows) != 4 or not all(isinstance(day, str) for day in windows):
+        raise listings.ListingInvalid("invalid_listing_sales_window")
+    return windows
+
+
+def _read_manifest(encoded):
+    document = json.loads(encoded)
+    if not isinstance(document, dict) or (document and not all(
+        isinstance(document.get(field), str) for field in ("shop_id", "marketplace", "start_date", "end_date")
+    )):
+        raise listings.ListingInvalid("invalid_search_term_report_manifest")
+    return document
+
+
+def _deliver(conn, subscription, group, kind, event, scope, model, trace_id, *, binding=None):
+    windows = _checked_windows(json.loads(subscription["windows"]))
     order_basis = subscription["order_basis"]
     publication_id = None
     run_id = None
-    trace_id = None
-    manifest = json.loads(event["manifest"]) if kind == "report" else None
+    manifest = None
+    if kind == "report":
+        report = conn.execute("SELECT manifest FROM search_term_report_imports WHERE import_id=?",
+                              (event["event_id"],)).fetchone()
+        manifest = _read_manifest(report["manifest"])
     current = _current_publication(conn, scope)
     if current is not None and current["source"] == subscription["source"]:
         publication_id = current["publication_id"]
@@ -147,25 +186,18 @@ def _deliver(conn, subscription, group, kind, event, scope, model):
         if kind == "order" and next_basis == order_basis:
             outcome = "outside_window"
         else:
-            trace_id = start_trace(user_id=subscription["user_id"], source="automatic_listing_publication")
             try:
+                options = {"binding": binding} if binding is not None else {}
                 run_id, created = inspections._accept_publication(
                     conn, group, publication_id, windows, True, model, record, trace_id, None,
                     expected_report=event["event_id"] if kind == "report" else None,
                     allow_listing_proposal=bool(subscription["allow_listing_proposal"]),
-                    subscription_id=subscription["subscription_id"])
+                    subscription_id=subscription["subscription_id"], **options)
                 outcome = "accepted" if created else "replayed"
             except inspections.PublicationReportUnused as error:
                 outcome = str(error)
-            except (chat_groups.GroupConflict, chat_groups.GroupCapacityExceeded):
-                end_trace(trace_id, "deferred")
-                raise
-            except BaseException:
-                end_trace(trace_id, "failed")
-                raise
         order_basis = next_basis
     subscription_id = subscription["subscription_id"]
-    trace_id = trace_id or start_trace(user_id=subscription["user_id"], source="automatic_listing_publication")
     conn.execute("""INSERT INTO inspection_subscription_deliveries
         (subscription_id,kind,position,event_id,publication_id,outcome,run_id,trace_id) VALUES (?,?,?,?,?,?,?,?)""",
                  (subscription_id, kind, event["position"], event["event_id"], publication_id, outcome, run_id, trace_id))
@@ -178,99 +210,286 @@ def _deliver(conn, subscription, group, kind, event, scope, model):
             "run_id": run_id, "trace_id": trace_id}
 
 
+def _trace_result(trace_id, outcome, *, evidence=None):
+    try:
+        if evidence is not None:
+            add_trace_step(trace_id, "publication_delivery", outcome, evidence=evidence)
+        end_trace(trace_id, outcome)
+    except OSError:
+        # A trace sink failure cannot change or re-enqueue the business transaction.
+        _LOGGER.warning("Could not persist inspection delivery trace")
+
+
+def _retry_record(conn, key):
+    return conn.execute("""SELECT position,authority,retry_after_ns,failures FROM inspection_consumer_backoff
+        WHERE (kind,consumer_id)=(?,?)""", key).fetchone()
+
+
+def _attempt(conn, kind, consumer_id, position, user_id, capability, pending, deliver):
+    health.require(conn, capability)
+    authority = health.identity(conn)
+    if authority is None:
+        raise health.WorkerUnavailable
+    key = (kind, consumer_id)
+    previous = _retry_record(conn, key)
+
+    def same_retry(previous):
+        return previous is not None and (previous["position"], previous["authority"]) == (position, authority)
+
+    if same_retry(previous):
+        if health.monotonic_ns() < previous["retry_after_ns"]:
+            return None
+    trace_id = start_trace(user_id=user_id, source="automatic_listing_publication")
+    conn.execute("SAVEPOINT inspection_delivery")
+    try:
+        delivery = deliver(trace_id)
+        if delivery is not None and previous is not None:
+            conn.execute("DELETE FROM inspection_consumer_backoff WHERE (kind,consumer_id)=(?,?)", key)
+        health.require(conn, capability)
+    except (sqlite3.IntegrityError, json.JSONDecodeError, listings.ListingInvalid) as error:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK TO inspection_delivery")
+                conn.execute("RELEASE inspection_delivery")
+            else:
+                # A pre-commit SQLite constraint may have rolled the outer transaction back.
+                # Recheck its event and retry state after another writer may have advanced it.
+                if ((getattr(error, "sqlite_errorcode", 0) or 0) & 0xFF) != sqlite3.SQLITE_CONSTRAINT:
+                    raise
+                conn.execute("BEGIN IMMEDIATE")
+                health.require(conn, capability)
+                if health.identity(conn) != authority or not pending():
+                    _trace_result(trace_id, "deferred")
+                    return None
+                previous = _retry_record(conn, key)
+                if same_retry(previous) and health.monotonic_ns() < previous["retry_after_ns"]:
+                    _trace_result(trace_id, "deferred")
+                    return None
+            failures = min((previous["failures"] if same_retry(previous) else 0) + 1, len(_RETRY_INTERVAL_NS))
+            retry_after = health.monotonic_ns() + _RETRY_INTERVAL_NS[failures - 1]
+            conn.execute("""INSERT INTO inspection_consumer_backoff VALUES (?,?,?,?,?,?)
+                ON CONFLICT(kind,consumer_id) DO UPDATE SET position=excluded.position,authority=excluded.authority,
+                    retry_after_ns=excluded.retry_after_ns,failures=excluded.failures""",
+                         (*key, position, authority, retry_after, failures))
+            health.require(conn, capability)
+        except (*_EXPECTED_DEFERRALS, health.WorkerUnavailable):
+            _trace_result(trace_id, "deferred")
+            raise
+        except (sqlite3.Error, OSError):
+            _trace_result(trace_id, "failed")
+            raise
+        return {
+            "outcome": "retry_deferred", "trace_id": trace_id,
+            "kind": kind, "consumer_id": consumer_id, "position": position,
+            "failures": failures, "retry_after_ns": retry_after,
+        }
+    except (*_EXPECTED_DEFERRALS, health.WorkerUnavailable):
+        _trace_result(trace_id, "deferred")
+        raise
+    except BaseException:
+        _trace_result(trace_id, "failed")
+        raise
+    conn.execute("RELEASE inspection_delivery")
+    if delivery is None:
+        _trace_result(trace_id, "deferred")
+    return delivery
+
+
+def _subscription_event(conn, subscription_id):
+    row = conn.execute("SELECT * FROM inspection_subscriptions WHERE subscription_id=?",
+                       (subscription_id,)).fetchone()
+    if row is None:
+        return None
+    scope = tuple(row[key] for key in listings._TARGET_KEYS)
+    group = chat_groups._group(conn, row["user_id"], row["conversation_id"])
+    if (group["archived"] or chat_groups._running(conn, row["conversation_id"])
+            or not _visible(conn, row["user_id"], row["source"], scope)):
+        return None
+    kind, event = "order", _next_order(conn, row, scope)
+    if event is None:
+        kind, event = "report", _next_report(conn, row)
+    if event is not None:
+        return row, group, scope, kind, event
+    return None
+
+
 def _consume(subscription_id, model):
-    with chat_groups._write() as conn:
-        row = conn.execute("SELECT * FROM inspection_subscriptions WHERE subscription_id=?",
-                           (subscription_id,)).fetchone()
-        scope = tuple(row[key] for key in listings._TARGET_KEYS)
-        group = chat_groups._group(conn, row["user_id"], row["conversation_id"])
-        if (group["archived"] or chat_groups._running(conn, row["conversation_id"])
-                or not _visible(conn, row["user_id"], row["source"], scope)):
+    with authority.transaction() as conn:
+        item = _subscription_event(conn, subscription_id)
+        if item is None:
             return None
-        kind, event = "order", _next_order(conn, row, scope)
-        if event is None:
-            kind, event = "report", _next_report(conn, row)
-        if event is None:
-            return None
-        delivery = conn.execute("""SELECT * FROM inspection_subscription_deliveries
-            WHERE (subscription_id,kind,position)=(?,?,?)""", (subscription_id, kind, event["position"])).fetchone()
-        if delivery is None:
-            return _deliver(conn, row, group, kind, event, scope, model)
-        cursor = "order_after" if kind == "order" else "report_after"
-        conn.execute(f"UPDATE inspection_subscriptions SET {cursor}=? WHERE subscription_id=?",
-                     (event["position"], subscription_id))
-        return {**dict(delivery), "outcome": "duplicate",
-                "trace_id": start_trace(user_id=row["user_id"], source="automatic_listing_publication")}
+        row, group, scope, kind, event = item
+
+        def pending():
+            latest = _subscription_event(conn, subscription_id)
+            if latest is None:
+                return False
+            _, _, _, current_kind, current_event = latest
+            return (current_kind, current_event["position"], current_event["event_id"]) == (
+                kind, event["position"], event["event_id"])
+
+        def apply(trace_id):
+            binding = None
+            if authority.required(conn):
+                permit = bool(row["allow_listing_proposal"])
+                trusted_scope = {
+                    "user_id": row["user_id"], "conversation_id": row["conversation_id"],
+                    "target": dict(zip(listings._TARGET_KEYS, scope)), "source": row["source"],
+                    "windows": _checked_windows(json.loads(row["windows"])),
+                    "allow_listing_proposal": permit, "subscription_id": subscription_id,
+                }
+                binding = authority.bind_subscription(conn, subscription_id, trusted_scope,
+                                                      "propose" if permit else "inspect")
+            delivery = conn.execute("""SELECT * FROM inspection_subscription_deliveries
+                WHERE (subscription_id,kind,position)=(?,?,?)""", (subscription_id, kind, event["position"])).fetchone()
+            if delivery is None:
+                options = {"binding": binding} if binding is not None else {}
+                return _deliver(conn, row, group, kind, event, scope, model, trace_id, **options)
+            cursor = "order_after" if kind == "order" else "report_after"
+            conn.execute(f"UPDATE inspection_subscriptions SET {cursor}=? WHERE subscription_id=?",
+                         (event["position"], subscription_id))
+            return {**dict(delivery), "outcome": "duplicate", "trace_id": trace_id}
+
+        capability = health.PUBLICATION if kind == "order" else health.REPORT
+        return _attempt(conn, kind, subscription_id, event["position"], row["user_id"], capability, pending, apply)
 
 
 _MANUAL_REPORT = """FROM inspection_tasks t JOIN background_inspections b ON b.run_id=t.current_run_id
     JOIN chat_groups g ON g.conversation_id=t.conversation_id AND g.user_id=t.user_id AND NOT g.archived
     JOIN listing_test_shops l ON (l.user_id,l.shop_id,l.marketplace_id)=(t.user_id,
-      json_extract(b.spec,'$.publication.target.shop_id'),json_extract(b.spec,'$.publication.target.marketplace_id'))
+      json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.publication.target.shop_id'),
+      json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.publication.target.marketplace_id'))
     JOIN listing_test_products p ON (p.shop_id,p.marketplace_id,p.sku)=(l.shop_id,l.marketplace_id,
-      json_extract(b.spec,'$.publication.target.sku'))
+      json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.publication.target.sku'))
     LEFT JOIN inspection_task_report_cursors c USING(task_id)
     JOIN search_term_report_imports r ON r.conversation_id=t.conversation_id
-      AND r.version > max(coalesce(c.report_after,0),coalesce(json_extract(t.dependency,'$.report.version'),0))
-      AND json_extract(r.manifest,'$.shop_id')=json_extract(b.spec,'$.publication.target.shop_id')
-      AND json_extract(r.manifest,'$.marketplace')=json_extract(b.spec,'$.publication.target.marketplace_id')
-      AND json_extract(r.manifest,'$.start_date')<=json_extract(b.spec,'$.windows[3]')
-      AND json_extract(r.manifest,'$.end_date')>=json_extract(b.spec,'$.windows[2]')
-    WHERE t.state IN ('waiting_report','retryable') AND json_extract(b.spec,'$.subscription_id') IS NULL
+      AND r.version > max(coalesce(c.report_after,0),
+          coalesce(json_extract(CASE WHEN json_valid(t.dependency) THEN t.dependency END,'$.report.version'),0))
+      AND CASE WHEN json_valid(r.manifest) AND json_valid(b.spec) THEN (
+          json_extract(r.manifest,'$.shop_id')=json_extract(b.spec,'$.publication.target.shop_id')
+          AND json_extract(r.manifest,'$.marketplace')=json_extract(b.spec,'$.publication.target.marketplace_id')
+          AND json_extract(r.manifest,'$.start_date')<=json_extract(b.spec,'$.windows[3]')
+          AND json_extract(r.manifest,'$.end_date')>=json_extract(b.spec,'$.windows[2]')
+      ) ELSE json_valid(b.spec) END
+    WHERE t.state IN ('waiting_report','retryable') AND (t.dependency IS NULL OR json_valid(t.dependency))
+      AND json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.subscription_id') IS NULL
       AND EXISTS (SELECT 1 FROM order_shop_access o WHERE o.user_id=t.user_id
-          AND o.shop_id=json_extract(b.spec,'$.publication.target.shop_id')
-          AND o.source=json_extract(b.spec,'$.publication.snapshot.source'))"""
+          AND o.shop_id=json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.publication.target.shop_id')
+          AND o.source=json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.publication.snapshot.source'))"""
+
+
+def _manual_event(conn, task_id):
+    row = conn.execute("SELECT t.*, b.spec, r.version, r.import_id, r.manifest " + _MANUAL_REPORT
+                       + " AND t.task_id=? ORDER BY r.version LIMIT 1", (task_id,)).fetchone()
+    if row is None or chat_groups._running(conn, row["conversation_id"]):
+        return None
+    spec = json.loads(row["spec"])
+    scope = listings._key(spec["publication"]["target"])
+    source = spec["publication"]["snapshot"]["source"]
+    if _visible(conn, row["user_id"], source, scope):
+        return row, spec, scope, source
+    return None
 
 
 def _consume_manual_report(task_id, model):
-    with chat_groups._write() as conn:
-        row = conn.execute("SELECT t.*, b.spec, r.version, r.import_id " + _MANUAL_REPORT
-                           + " AND t.task_id=? ORDER BY r.version LIMIT 1", (task_id,)).fetchone()
-        if row is None or chat_groups._running(conn, row["conversation_id"]):
+    with authority.transaction() as conn:
+        binding = None
+        if authority.required(conn):
+            head = conn.execute("""SELECT t.current_run_id,b.spec FROM inspection_tasks t
+                JOIN background_inspections b ON b.run_id=t.current_run_id
+                WHERE t.task_id=? AND t.state IN ('waiting_report','retryable') AND json_valid(b.spec)""",
+                                (task_id,)).fetchone()
+            if head is None:
+                return None
+            parent = head["current_run_id"]
+            binding = authority.load(conn, parent)
+            if binding is None or binding.kind != "session":
+                return None
+            authority.enforce(authority.check_execution(conn, parent, "inspect", "report_continuation"))
+            spec = json.loads(head["spec"])
+            if spec.get("allow_listing_proposal", True):
+                authority.enforce(authority.check_execution(conn, parent, "propose", "report_continuation"))
+        item = _manual_event(conn, task_id)
+        if item is None:
             return None
-        spec = json.loads(row["spec"])
-        scope = listings._key(spec["publication"]["target"])
-        source = spec["publication"]["snapshot"]["source"]
-        if not _visible(conn, row["user_id"], source, scope):
-            return None
-        current = _current_publication(conn, scope)
-        if not current or current["source"] != source:
-            return None
-        if conn.execute("SELECT 1 FROM order_sales_pending WHERE (shop_id,marketplace_id,sku)=(?,?,?)",
-                        scope).fetchone():
-            return None
-        record = order_sales.read_publication(conn, row["user_id"], current["publication_id"])
-        if record is None:
-            return None
-        group = chat_groups._group(conn, row["user_id"], row["conversation_id"])
-        trace_id = start_trace(user_id=row["user_id"], source="automatic_listing_publication")
-        run_id = None
-        try:
-            run_id, created = inspections._accept_publication(
-                conn, group, record["publication_id"], spec["windows"], True, model, record, trace_id, None,
-                expected_report=row["import_id"], allow_listing_proposal=spec.get("allow_listing_proposal", True))
-            outcome = "accepted" if created else "replayed"
-        except inspections.PublicationReportUnused as error:
-            outcome = str(error)
-        except BaseException:
-            end_trace(trace_id, "deferred")
-            raise
-        conn.execute("""INSERT INTO inspection_task_report_cursors VALUES (?,?)
-            ON CONFLICT(task_id) DO UPDATE SET report_after=excluded.report_after""", (task_id, row["version"]))
-        return {"task_id": task_id, "kind": "report", "position": row["version"], "event_id": row["import_id"],
-                "run_id": run_id, "outcome": outcome, "trace_id": trace_id}
+        row, spec, scope, source = item
+
+        def pending():
+            latest = _manual_event(conn, task_id)
+            return latest is not None and (latest[0]["version"], latest[0]["import_id"]) == (
+                row["version"], row["import_id"])
+
+        def apply(trace_id):
+            _read_manifest(row["manifest"])
+            windows = _checked_windows(spec.get("windows"))
+            current = _current_publication(conn, scope)
+            if not current or current["source"] != source:
+                return None
+            if conn.execute("SELECT 1 FROM order_sales_pending WHERE (shop_id,marketplace_id,sku)=(?,?,?)",
+                            scope).fetchone():
+                return None
+            record = order_sales.read_publication(conn, row["user_id"], current["publication_id"])
+            if record is None:
+                return None
+            group = chat_groups._group(conn, row["user_id"], row["conversation_id"])
+            run_id = None
+            try:
+                options = {"binding": binding} if binding is not None else {}
+                run_id, created = inspections._accept_publication(
+                    conn, group, record["publication_id"], windows, True, model, record, trace_id, None,
+                    expected_report=row["import_id"], allow_listing_proposal=spec.get("allow_listing_proposal", True),
+                    **options)
+                outcome = "accepted" if created else "replayed"
+            except inspections.PublicationReportUnused as error:
+                outcome = str(error)
+            conn.execute("""INSERT INTO inspection_task_report_cursors VALUES (?,?)
+                ON CONFLICT(task_id) DO UPDATE SET report_after=excluded.report_after""", (task_id, row["version"]))
+            return {"task_id": task_id, "kind": "report", "position": row["version"], "event_id": row["import_id"],
+                    "run_id": run_id, "outcome": outcome, "trace_id": trace_id}
+
+        return _attempt(conn, "manual_report", task_id, row["version"], row["user_id"], health.REPORT, pending, apply)
 
 
-def consume(model):
-    """Advance one event per eligible subscription, with B admission in the same write."""
+def _manual_work(conn, after, through):
+    if authority.required(conn):
+        # Scan scheduler keys only. Report manifests are loaded under the
+        # original interactive authorization in _consume_manual_report.
+        return conn.execute("""SELECT t.rowid,t.task_id,t.user_id FROM inspection_tasks t
+            JOIN background_inspections b ON b.run_id=t.current_run_id
+            WHERE t.state IN ('waiting_report','retryable') AND json_valid(b.spec)
+            AND json_extract(CASE WHEN json_valid(b.spec) THEN b.spec END,'$.subscription_id') IS NULL
+            AND t.rowid>? AND t.rowid<=? ORDER BY t.rowid LIMIT ?""", (after, through, _SCAN_PAGE)).fetchall()
+    return conn.execute("SELECT DISTINCT t.rowid,t.task_id,t.user_id " + _MANUAL_REPORT
+                        + " AND t.rowid>? AND t.rowid<=? ORDER BY t.rowid LIMIT ?",
+                        (after, through, _SCAN_PAGE)).fetchall()
+
+
+def _page(conn, scan, table, read):
+    if table in scan:
+        after, through = scan[table]
+    else:
+        after = 0
+        through = conn.execute(f"SELECT coalesce(max(rowid),0) FROM {table}").fetchone()[0]
+    rows = read(conn, after, through)
+    if len(rows) < _SCAN_PAGE or rows[-1][0] == through:
+        scan.pop(table, None)
+    else:
+        scan[table] = (rows[-1][0], through)
+    return rows
+
+
+def consume(model, *, scan=None):
+    """Advance one event per item in a bounded page of each independent stream."""
+    if scan is None:
+        scan = {}
     user_limit = (chat_groups.INFLIGHT_LIMITS or (0, 0))[0]
     full_accounts = set()
     progressed = False
     # Each preflight gets a fresh read, including slots committed earlier in this pass.
     with closing(database.get_db(read_only=True)) as conn:
-        manual = [tuple(row) for row in conn.execute("SELECT DISTINCT t.task_id,t.user_id " + _MANUAL_REPORT)]
-        for work, deliver in ((_work(conn), _consume), (manual, _consume_manual_report)):
-            for key, user_id in work:
+        for table, read, deliver in (("inspection_subscriptions", _work, _consume),
+                                     ("inspection_tasks", _manual_work, _consume_manual_report)):
+            for _, key, user_id in _page(conn, scan, table, read):
                 if user_id in full_accounts:
                     continue
                 if user_limit and conn.execute(
@@ -280,11 +499,10 @@ def consume(model):
                     continue
                 try:
                     delivery = deliver(key, model)
-                except (chat_groups.GroupNotFound, chat_groups.GroupConflict, chat_groups.GroupCapacityExceeded):
+                except (*_EXPECTED_DEFERRALS, health.WorkerUnavailable):
                     continue
                 if delivery:
-                    progressed = True
+                    progressed |= delivery["outcome"] != "retry_deferred"
                     trace_id = delivery.pop("trace_id")
-                    add_trace_step(trace_id, "publication_delivery", delivery["outcome"], evidence=delivery)
-                    end_trace(trace_id, delivery["outcome"])
+                    _trace_result(trace_id, delivery["outcome"], evidence=delivery)
     return progressed

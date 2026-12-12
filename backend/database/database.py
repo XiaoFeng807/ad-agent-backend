@@ -4,9 +4,10 @@ from contextlib import closing
 from pathlib import Path
 
 from backend.config.config import settings
-from backend.database import mysql_diagnosis
+from backend.database import inspection_authority, mysql_diagnosis, storage_identity
 from backend.database.listing_operations import SCHEMA as LISTING_SCHEMA
 from backend.database.order_sales import SCHEMA as ORDER_SALES_SCHEMA
+from backend.database.order_sync_ledger import SCHEMA as ORDER_SYNC_SCHEMA
 from backend.database.orders import SCHEMA as ORDER_SCHEMA
 from backend.database.product_documents import SCHEMA as PRODUCT_DOCUMENT_SCHEMA
 from backend.database.search_term_reports import SCHEMA as SEARCH_TERM_SCHEMA
@@ -42,6 +43,20 @@ def sandbox_memory_root():
 
 def get_db(*, read_only=False, must_exist=False, timeout=5.0):
     sandbox = sandbox_db_path()
+    if storage_identity.enabled():
+        expected = validate_sealed_storage(sandbox, timeout=timeout)
+        mode = "ro" if read_only else "rw"
+        conn = sqlite3.connect(f"{sandbox.as_uri()}?mode={mode}", uri=True, timeout=timeout)
+        try:
+            storage_identity.verify_open(conn, sandbox, expected)
+            if not (read_only or must_exist):
+                conn.execute("PRAGMA journal_mode=WAL")
+            inspection_authority.configure_connection(conn)
+        except BaseException:
+            conn.close()
+            raise
+        conn.row_factory = sqlite3.Row
+        return conn
     if sandbox is not None and sandbox.exists():
         # Recognize importer output before opening a writable connection or enabling WAL.
         with closing(sqlite3.connect(f"{sandbox.as_uri()}?mode=ro", uri=True, timeout=timeout)) as inspection:
@@ -58,8 +73,23 @@ def get_db(*, read_only=False, must_exist=False, timeout=5.0):
     else:
         conn = sqlite3.connect(sandbox or DB_PATH, timeout=timeout)
         conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        inspection_authority.configure_connection(conn)
+    except BaseException:
+        conn.close()
+        raise
     conn.row_factory = sqlite3.Row
     return conn
+
+def validate_sealed_storage(path=None, *, timeout=5.0):
+    if not storage_identity.enabled():
+        return None
+    if settings.APP_STARTUP_MODE != "business" or settings.DIAGNOSIS_MYSQL_ENABLED:
+        raise ValueError("sealed storage identity applies only to SQLite business mode")
+    if not Path(settings.DIAGNOSIS_SANDBOX_DB_PATH).is_absolute():
+        raise ValueError("sealed storage requires an explicit absolute database configuration")
+    return storage_identity.preflight(path if path is not None else sandbox_db_path(), timeout=timeout)
+
 
 def hash_password(password):
     return hashlib.sha256(password.encode()).hexdigest()
@@ -89,6 +119,7 @@ def init_db():
     tables = [
         *ORDER_SCHEMA,
         *ORDER_SALES_SCHEMA,
+        *ORDER_SYNC_SCHEMA,
         """CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
@@ -261,6 +292,7 @@ def init_db():
     ]
 
     with closing(get_db()) as conn, conn:
+        inspection_authority.enable_foreign_keys(conn)
         conn.execute("BEGIN IMMEDIATE")
         for sql in tables:
             conn.execute(sql)
@@ -288,6 +320,11 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS alerts_review_period ON alerts(user_id, type, level, created_at)")
         conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS alerts_ctr_check_identity
                       ON alerts(user_id, plan_id, ctr_check_key)""")
+        plan_columns = {row[1] for row in conn.execute("PRAGMA table_info(ad_plans)")}
+        if "archived_at" not in plan_columns:
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise sqlite3.IntegrityError("Existing foreign key violations prevent plan archive migration")
+            conn.execute("ALTER TABLE ad_plans ADD COLUMN archived_at TEXT")
 
 
 def seed_data(*, require_sandbox=False):

@@ -3,16 +3,28 @@
 import argparse
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 
 
 def bind(business_db, artifact, plan_id, owner_id, source_plan_id):
+    database_path = Path(business_db).resolve()
+    identity = None
+    if "STOREPILOT_DB_IDENTITY_FILE" in os.environ:
+        from backend.database import database, storage_identity
+
+        if database_path != database.sandbox_db_path():
+            raise ValueError("plan binding target differs from the sealed database configuration")
+        identity = database.validate_sealed_storage(database_path)
     with closing(sqlite3.connect(Path(artifact).resolve().as_uri()+"?mode=ro",uri=True)) as source:
         manifest=json.loads(source.execute("SELECT manifest FROM metadata").fetchone()[0])
         if not source.execute("SELECT 1 FROM plan_daily_metrics WHERE source_plan_id=?",(source_plan_id,)).fetchone():
             raise ValueError("source campaign not found")
-    with closing(sqlite3.connect(Path(business_db).resolve().as_uri()+"?mode=rw",uri=True)) as conn,conn:
+    with closing(sqlite3.connect(database_path.as_uri()+"?mode=rw",uri=True)) as conn,conn:
+        if identity is not None:
+            storage_identity.verify_open(conn, database_path, identity)
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
         if not conn.execute("SELECT 1 FROM ad_plans WHERE id=? AND user_id=?",(plan_id,owner_id)).fetchone():
             raise ValueError("owned local plan not found")

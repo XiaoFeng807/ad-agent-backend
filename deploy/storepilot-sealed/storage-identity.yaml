@@ -1,0 +1,20 @@
+# Apply after the sealed Compose overlay. Mount an operator-pinned identity outside /app/data.
+x-storage-identity: &storage-identity
+  type: bind
+  source: ${STOREPILOT_SEALED_DB_IDENTITY_FILE:?set the independently pinned SQLite identity file}
+  target: /run/storepilot-storage/identity.json
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  web:
+    environment:
+      STOREPILOT_DB_IDENTITY_FILE: /run/storepilot-storage/identity.json
+    volumes:
+      - *storage-identity
+  inspection-worker:
+    environment:
+      STOREPILOT_DB_IDENTITY_FILE: /run/storepilot-storage/identity.json
+    volumes:
+      - *storage-identity

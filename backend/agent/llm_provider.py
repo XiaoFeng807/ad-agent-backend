@@ -32,6 +32,19 @@ class LLMProvider(ABC):
         pass
 
 
+class LocalInspectionReceiver(ABC):
+    """Explicit offline endpoint for the guarded inspection handoff."""
+
+    @abstractmethod
+    def receive(self, **payload):
+        """Receive the request locally and return a callable for the result.
+
+        This entry point must complete without waiting or performing I/O.
+        The result callable runs after the storage transaction is closed.
+        """
+        raise NotImplementedError
+
+
 # ==================== OpenAI 兼容适配器 ====================
 class _NonThinkingCompletions:
     """Keep tool continuations in non-thinking mode until reasoning history is supported."""
@@ -70,7 +83,7 @@ class _NonThinkingChat:
 
 def create_completion(provider, budget, *, role, step, without_memory=None,
                       optional=False, preflight=False, sdk_max_retries=None, authorize_dispatch=None,
-                      refresh_history=None, **payload):
+                      refresh_history=None, handoff=None, confirm_receipt=None, **payload):
     """Prepare the request, then let the caller authorize its handoff to the SDK."""
     from backend.agent.request_budget import ChatSessionInvalid, ExecutionStopped
 
@@ -90,7 +103,7 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
         payload = budget.prepare(payload, **budget_options)
     if preflight:
         return None
-    sdk_create = completions.create
+    sdk_create = completions.create if handoff is None else None
     if execution is not None:
         if not execution.reserve("model", keep=int(role != "orchestrator")):
             raise ExecutionStopped(execution.stop_code() or "model_budget_exhausted")
@@ -117,7 +130,9 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
                 if "timeout" in payload:
                     dispatch_input["timeout"] = payload["timeout"]
                 payload = budget.prepare(dispatch_input, **budget_options) if budget is not None else dispatch_input
-        response = sdk_create(**payload)
+        response = sdk_create(**payload) if handoff is None else handoff(completions, payload)
+        if confirm_receipt is not None:
+            confirm_receipt()
     except ChatSessionInvalid as error:
         if execution is not None:
             add_trace_step(budget.trace_id, "model_result", step, status="error", error_code=error.code, **link)

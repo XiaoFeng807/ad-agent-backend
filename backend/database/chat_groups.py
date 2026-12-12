@@ -683,6 +683,8 @@ def stop(user_id, conversation_id, run_id):
         if row["status"] == "stopped":
             entry = conn.execute("SELECT details FROM chat_group_entries WHERE run_id=? AND kind='stop'",
                                  (run_id,)).fetchone()
+            if entry is None:
+                raise GroupConflict("本轮已结束，请发起新一轮")
             return json.loads(entry["details"])
         if row["status"] == "completed":
             raise GroupConflict("本轮答案已提交，可刷新工作群查看")

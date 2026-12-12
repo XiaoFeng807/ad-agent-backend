@@ -266,15 +266,27 @@ def _date(value):
     return parsed
 
 
-def _window(sales, start, end):
+def sale_fact_state(point):
+    """The legacy integer/null representation remains valid for known and missing."""
+    if point.get("state") == "unresolved":
+        return "unresolved"
+    return "missing" if point["units"] is None else "known"
+
+
+def _window(sales, start, end, unresolved=()):
     span = (end - start).days + 1
     if not 1 <= span <= 90:
         raise ListingInvalid("invalid_listing_sales_window")
     days = [(start + timedelta(days=offset)).isoformat() for offset in range(span)]
-    points = [{"date": day, "units": sales.get(day)} for day in days]
+    affected = set(unresolved).intersection(days)
+    points = [{"date": day, "units": None, "state": "unresolved"} if day in affected
+              else {"date": day, "units": sales.get(day)} for day in days]
     covered = [point["units"] for point in points if point["units"] is not None]
-    return {"start_date": days[0], "end_date": days[-1], "days": points, "covered_days": len(covered),
-            "units": sum(covered) if len(covered) == span else None}
+    result = {"start_date": days[0], "end_date": days[-1], "days": points, "covered_days": len(covered),
+              "units": sum(covered) if len(covered) == span else None}
+    if affected:
+        result.update(state="unresolved", unresolved_days=sorted(affected))
+    return result
 
 
 def _current_order_sales(conn, target):
@@ -341,6 +353,8 @@ def read_order_sales_snapshot(conn, user_id, target, snapshot_id):
 
 def read_sales(conn, user_id, shop_id, marketplace_id, sku, baseline_start=None, baseline_end=None,
                current_start=None, current_end=None):
+    from backend.database import order_sales
+
     target = _scope(shop_id, marketplace_id, sku)
     if scope_error(conn, user_id, *_key(target)):
         return None
@@ -355,16 +369,18 @@ def read_sales(conn, user_id, shop_id, marketplace_id, sku, baseline_start=None,
              else json.loads(row["series"]) if row is not None else {})
     if sales is None:
         return None
+    unresolved = order_sales.unresolved_days(conn, user_id, target, snapshot["source"] if snapshot else None,
+                                             snapshot=snapshot)
     result = {"source": SOURCE, "target": target, "version": row["version"] if row is not None else None}
     if snapshot is not None:
         result["order_snapshot"] = _order_snapshot(snapshot)
     if baseline_start is None and baseline_end is None:
-        return {**result, "current": _window(sales, _date(current_start), _date(current_end))}
+        return {**result, "current": _window(sales, _date(current_start), _date(current_end), unresolved)}
     b_start, b_end, c_start, c_end = map(_date, (baseline_start, baseline_end, current_start, current_end))
     if b_end >= c_start or (b_end - b_start) != (c_end - c_start):
         raise ListingInvalid("invalid_listing_sales_window")
-    baseline = _window(sales, b_start, b_end)
-    current = _window(sales, c_start, c_end)
+    baseline = _window(sales, b_start, b_end, unresolved)
+    current = _window(sales, c_start, c_end, unresolved)
     first, second = baseline["units"], current["units"]
     delta = second - first if first is not None and second is not None else None
     return {**result, "baseline": baseline, "current": current,
@@ -480,6 +496,8 @@ def build_proposal(listing, facts, bullets, *, artifact_refs=None, sales=None, c
         if sales["target"] != target or sales["source"] != SOURCE:
             raise ListingInvalid("listing_evidence_mismatch")
         baseline, current = sales["baseline"], sales["current"]
+        if any(sale_fact_state(window) == "unresolved" for window in (baseline, current)):
+            raise ListingInvalid("listing_unresolved_sales")
         result["sales_basis"] = {"version": sales["version"],
             "evidence_sha256": _digest(sales), **dict(zip(
             _WINDOW_KEYS, (baseline["start_date"], baseline["end_date"], current["start_date"], current["end_date"]),
@@ -626,7 +644,7 @@ def _require_snapshot(conn, user_id, snapshot, *, trace_id=None, run_id=None, ch
             for row in snapshot["comparison_basis"]:
                 metric = verify("get_listing_sales", read_sales, row["target"], row["artifact_id"], dates,
                                 known=sales if row["target"] == target and conn.in_transaction else None)
-                if metric is None:
+                if not listing_evidence.complete_sales(metric):
                     raise ListingConflict("listing_evidence_changed")
                 comparison.append({"artifact_id": row["artifact_id"], "result": metric})
         report_basis = None
@@ -863,12 +881,13 @@ def read_cycle_review(conn, user_id, conversation_id, run_id, action_id):
         raise ListingConflict("listing_evidence_changed")
     today = _review_day().isoformat()
     current = _window({point["date"]: point["units"] for point in sales["current"]["days"]
-                       if point["date"] < today}, start, end)
-    missing = [point["date"] for point in current["days"] if point["units"] is None]
-    change = None if missing else current["units"] - baseline["units"]
+                       if point["date"] < today}, start, end,
+                      [day for day in sales["current"].get("unresolved_days", ()) if day < today])
+    missing = [point["date"] for point in current["days"] if sale_fact_state(point) == "missing"]
+    change = None if current["units"] is None else current["units"] - baseline["units"]
     result = {"target": target, "receipt_id": row["receipt_id"], "action_id": action_id,
             "sales_timezone": SALES_TIMEZONE, "approved_day": approved_day.isoformat(),
-            "status": "incomplete" if missing else "complete", "baseline": baseline, "current": current,
+              "status": "incomplete" if current["units"] is None else "complete", "baseline": baseline, "current": current,
             "missing_dates": missing, "units_delta": change,
             "units_change_pct": round(change * 100 / baseline["units"], 6) if change is not None and baseline["units"] else None}
     if publication := source.get("publication"):
@@ -882,8 +901,8 @@ def read_cycle_review(conn, user_id, conversation_id, run_id, action_id):
                       publication=publication, baseline_snapshot=original_snapshot, observation_snapshot=current_snapshot,
                       observation_inspection=dict(follow_up) if follow_up else None,
                       known_units=sum(point["units"] for point in current["days"] if point["units"] is not None),
-                      effect_status="unknown", recommendation=("补齐缺报日期后继续比较。" if missing
-                                                               else "继续观察同期销量和其他影响因素。"))
+                      effect_status="unknown", recommendation=("核对订单冲突后继续比较。" if current.get("unresolved_days")
+                          else "补齐缺报日期后继续比较。" if missing else "继续观察同期销量和其他影响因素。"))
     return result
 
 

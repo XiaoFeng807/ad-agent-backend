@@ -1,12 +1,14 @@
 """StorePilot FastAPI 应用。启动：python -m uvicorn fast_server:app --host 127.0.0.1 --port 5010。"""
 
+import asyncio
 import os, json, datetime, time
+import logging
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import replace
 from sqlite3 import Error as SQLiteError
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 # 加载 .env
@@ -30,10 +32,10 @@ from backend.agent.start_rate import AccountStartRate
 from backend.agent.team_tools import TeamBudget
 from backend.agent.multi_window_review import parse_review_goal
 from backend.agent.product_evidence_reply import requested as product_evidence_requested
-from backend.database.database import DB_PATH, get_db, init_db, sandbox_db_path, seed_data
+from backend.database.database import DB_PATH, get_db, init_db, sandbox_db_path, seed_data, validate_sealed_storage
 from backend.database.diagnosis_pauses import PauseRejected, confirm_pause, group_pause_request, pause_enabled, read_pause
 from backend.database.diagnosis_reviews import confirm_review, read_review
-from backend.database import chat_groups, chat_storage, listing_operations, mysql_diagnosis
+from backend.database import chat_groups, chat_storage, listing_operations, mysql_diagnosis, plan_lifecycle
 from backend.database.ctr_alerts import CheckRejected, check_ctr_alert
 from backend.database.diagnosis_tasks import (
     CandidateRevisionChanged, InvalidNaturalSource, accept_diagnosis, list_diagnosis_tasks, read_diagnosis_task, save_diagnosis_reply,
@@ -75,6 +77,27 @@ def validate_mysql_startup_storage():
             mysql_diagnosis.chat_memory_root(conn)
 
 
+async def sweep_background_inspection_cleanup(stopping):
+    from backend.agent.background_inspection import sweep_cleanup
+
+    cursor = None
+    previous_error = None
+    while not stopping.is_set():
+        try:
+            cursor = await run_in_threadpool(sweep_cleanup, cursor)
+        except (SQLiteError, OSError, RuntimeError, ValueError) as error:
+            code = type(error).__name__
+            if previous_error != code:
+                logging.getLogger(__name__).warning("Background inspection cleanup deferred (%s)", code)
+            previous_error = code
+        else:
+            previous_error = None
+        try:
+            await asyncio.wait_for(stopping.wait(), timeout=1)
+        except TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """初始化当前启动模式的存储。"""
@@ -82,17 +105,26 @@ async def lifespan(app: FastAPI):
     demo = settings.APP_STARTUP_MODE == "demo"
     if demo and (settings.DIAGNOSIS_MYSQL_ENABLED or not settings.DIAGNOSIS_SANDBOX_DB_PATH.strip()):
         raise ValueError("Demo startup requires an independent SQLite DIAGNOSIS_SANDBOX_DB_PATH")
+    sealed = await run_in_threadpool(validate_sealed_storage)
     if settings.DIAGNOSIS_MYSQL_ENABLED:
         await run_in_threadpool(validate_mysql_startup_storage)
-    else:
+    elif sealed is None:
         await run_in_threadpool(init_db)
         if demo:
             await run_in_threadpool(seed_data, require_sandbox=True)
+    from backend.database.background_inspections import configured_model
+
+    stopping = asyncio.Event()
+    cleanup = (asyncio.create_task(sweep_background_inspection_cleanup(stopping))
+               if configured_model() is not None else None)
     app.state.startup_complete = True
     try:
         yield
     finally:
         app.state.startup_complete = False
+        if cleanup is not None:
+            stopping.set()
+            await cleanup
 
 
 MYSQL_DIAGNOSIS_ROUTES = {
@@ -169,6 +201,14 @@ class PlanCreateRequest(BaseModel):
 
 
 PlanPathId = Annotated[int, Path(ge=-(2**63), le=2**63 - 1)]
+
+
+class PlanArchiveRequest(BaseModel, extra="forbid"):
+    archived: bool = Field(strict=True)
+
+
+class PlanStatusRequest(BaseModel, extra="forbid"):
+    status: Literal["active", "paused"]
 
 
 # ===== 认证辅助 =====
@@ -305,6 +345,7 @@ PAUSE_ERRORS = {
     "pause_not_found": (404, "沙箱暂停动作或回执不存在"),
     "pause_session_invalid": (401, "Token 无效或已过期，请重新登录"),
     "pause_status_changed": (409, "目标状态已变化，请重新诊断"),
+    "plan_archived": (409, "plan_archived"),
     "pause_storage_error": (503, "沙箱暂停暂不可用，请重试"),
     "pause_sandbox_disabled": (404, "工作群 SQLite 暂停沙箱未启用"),
 }
@@ -506,14 +547,42 @@ async def alerts(request: Request):
     return {"code": 200, "data": data}
 
 
+@contextmanager
+def _plan_write(request):
+    from backend.database.database import get_db
+
+    authenticated_user_id(request)
+    try:
+        with closing(get_db()) as conn, conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn, session_user(request, conn)
+    except plan_lifecycle.PlanRejected as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
+    except SQLiteError:
+        raise HTTPException(status_code=503, detail="plan_storage_unavailable") from None
+
+
 @app.post("/api/plans/{plan_id}/toggle")
-def toggle_plan(plan_id: PlanPathId, user_id: int = Depends(authenticated_user_id)):
-    """切换计划状态（暂停/启用）"""
-    from backend.tools.tools import toggle_plan_status
-    result = toggle_plan_status(plan_id, user_id=user_id)
-    if not result["success"]:
-        raise HTTPException(status_code=404, detail=result["message"])
-    return {"code": 200, "data": result}
+def toggle_plan(plan_id: PlanPathId, request: Request):
+    """Preserve the legacy single-call toggle behavior."""
+    with _plan_write(request) as (conn, user_id):
+        status = plan_lifecycle.toggle(conn, plan_id, user_id)
+    return {"code": 200, "data": {"success": True, "message": "ok", "new_status": status}}
+
+
+@app.patch("/api/plans/{plan_id}/archive")
+def archive_plan(plan_id: PlanPathId, body: PlanArchiveRequest, request: Request):
+    with _plan_write(request) as (conn, user_id):
+        plan = plan_lifecycle.set_archived(conn, plan_id, user_id, body.archived)
+    return {"code": 200, "data": plan}
+
+
+@app.patch("/api/plans/{plan_id}/status")
+def set_plan_status(plan_id: PlanPathId, body: PlanStatusRequest, request: Request):
+    with _plan_write(request) as (conn, user_id):
+        plan = plan_lifecycle.set_status(conn, plan_id, user_id, body.status)
+    return {"code": 200, "data": plan}
 
 
 @app.post("/api/plans/{plan_id}/ctr-alert-check")
@@ -526,13 +595,9 @@ def plan_ctr_alert_check(plan_id: PlanPathId, request: Request):
 
 
 @app.delete("/api/plans/{plan_id}")
-def delete_plan(plan_id: PlanPathId, user_id: int = Depends(authenticated_user_id)):
-    """删除计划"""
-    from backend.database.database import get_db
-    with closing(get_db()) as conn, conn:
-        deleted = conn.execute("DELETE FROM ad_plans WHERE id=? AND user_id=?", (plan_id, user_id)).rowcount
-        if not deleted:
-            raise HTTPException(status_code=404, detail="计划不存在")
+def delete_plan(plan_id: PlanPathId, request: Request):
+    with _plan_write(request) as (conn, user_id):
+        plan_lifecycle.delete(conn, plan_id, user_id)
     return {"code": 200, "msg": "已删除"}
 
 
@@ -596,8 +661,16 @@ async def create_plan(request: Request, user_id: int = Depends(authenticated_use
 
 
 @app.get("/api/plans")
-def plans(user_id: int = Depends(authenticated_user_id)):
+def plans(request: Request, user_id: int = Depends(authenticated_user_id), include_archived: bool = False):
     """获取当前用户的广告计划"""
+    if include_archived:
+        from backend.database.database import get_db
+
+        with closing(get_db()) as conn, conn:
+            conn.execute("BEGIN")
+            owner = session_user(request, conn)
+            rows = conn.execute("SELECT * FROM ad_plans WHERE user_id=? ORDER BY id", (owner,)).fetchall()
+        return {"code": 200, "data": [dict(row) for row in rows]}
     from backend.tools.tools import get_plans_summary
     data = get_plans_summary(user_id=user_id)
     return {"code": 200, "data": data}
@@ -833,7 +906,7 @@ def register_inspection_subscription(conversation_id: str, body: InspectionSubsc
 def consume_listing_publication(conversation_id: str, body: PublishedInspectionRequest, request: Request,
                                 user_id: int = Depends(authenticated_user_id)):
     from importlib.util import find_spec
-    from backend.database import background_inspections
+    from backend.database import background_inspections, inspection_authority
 
     model = background_inspections.configured_model()
     reader = getattr(request.app.state, "listing_publication_reader", None)
@@ -850,7 +923,8 @@ def consume_listing_publication(conversation_id: str, body: PublishedInspectionR
         with group_request():
             run_id, created = background_inspections.accept_publication(
                 user_id, conversation_id, body.publication_id, [day.isoformat() for day in body.windows],
-                body.recheck, model, reader, trace_id, request_id)
+                body.recheck, model, reader, trace_id, request_id,
+                original_request=inspection_authority.RequestContext(user_id, get_token_from_request(request)))
         trace_status = "accepted" if created else "replayed"
         add_trace_step(trace_id, "publication", trace_status,
                        evidence={"run_id": run_id, "publication_id": body.publication_id})
@@ -860,6 +934,14 @@ def consume_listing_publication(conversation_id: str, body: PublishedInspectionR
         raise HTTPException(404, "销量发布不存在") from None
     except chat_groups.GroupCapacityExceeded as error:
         return _start_rejected(request, str(error), source="background_inspection")
+    except background_inspections.health.WorkerUnavailable:
+        return _inspection_unavailable()
+    except inspection_authority.AuthorityDenied as error:
+        raise _inspection_authority_error(error) from None
+    except inspection_authority.AuthorityUnknown:
+        return _inspection_unavailable("inspection_authority_unavailable", "巡检授权暂不可核实")
+    except (SQLiteError, OSError):
+        return _inspection_unavailable("inspection_storage_unavailable", "后台巡检存储暂不可用")
     finally:
         end_trace(trace_id, trace_status)
     return JSONResponse({"code": 0, "data": {"run_id": run_id}}, status_code=202 if created else 200,
@@ -870,7 +952,7 @@ def consume_listing_publication(conversation_id: str, body: PublishedInspectionR
 def start_background_inspection(conversation_id: str, body: BackgroundInspectionRequest, request: Request,
                                 user_id: int = Depends(authenticated_user_id)):
     from backend.agent.background_inspection import make_spec
-    from backend.database import background_inspections
+    from backend.database import background_inspections, inspection_authority
 
     model = background_inspections.configured_model()
     if model is None:
@@ -882,34 +964,69 @@ def start_background_inspection(conversation_id: str, body: BackgroundInspection
         with group_request():
             run_id, created = background_inspections.accept(
                 user_id, conversation_id, key, body.message, model, make_spec,
-                new_trace_id(), gateway_request_id(request))
+                new_trace_id(), gateway_request_id(request),
+                original_request=inspection_authority.RequestContext(user_id, get_token_from_request(request)))
     except listing_operations.ListingInvalid as error:
         raise HTTPException(422, str(error)) from None
     except chat_groups.GroupCapacityExceeded as error:
         return _start_rejected(request, str(error), source="background_inspection")
+    except background_inspections.health.WorkerUnavailable:
+        return _inspection_unavailable()
+    except inspection_authority.AuthorityDenied as error:
+        raise _inspection_authority_error(error) from None
+    except inspection_authority.AuthorityUnknown:
+        return _inspection_unavailable("inspection_authority_unavailable", "巡检授权暂不可核实")
+    except (SQLiteError, OSError):
+        return _inspection_unavailable("inspection_storage_unavailable", "后台巡检存储暂不可用")
     return JSONResponse({"code": 0, "data": {"run_id": run_id}}, status_code=202 if created else 200)
 
 
+def _inspection_unavailable(code="inspection_worker_unavailable", detail="当前没有可用的后台巡检执行进程"):
+    return JSONResponse({"code": code, "detail": detail}, status_code=503, headers={"Cache-Control": "no-store"})
+
+
+def _inspection_authority_error(error):
+    if error.reason in ("session_invalid", "session_expired"):
+        return HTTPException(401, "Token 无效或已过期，请重新登录")
+    return HTTPException(404, "巡检范围不存在")
+
+
 @app.get("/api/chat/conversations/{conversation_id}/inspection-tasks/{task_id}")
-def read_inspection_task(conversation_id: str, task_id: str, user_id: int = Depends(authenticated_user_id)):
-    from backend.database import background_inspections
+def read_inspection_task(conversation_id: str, task_id: str, request: Request,
+                         user_id: int = Depends(authenticated_user_id)):
+    from backend.database import background_inspections, inspection_authority
 
     if settings.DIAGNOSIS_MYSQL_ENABLED:
         raise HTTPException(404)
-    with group_request():
-        result = background_inspections.read_task(user_id, conversation_id, task_id)
+    try:
+        with group_request():
+            result = background_inspections.read_task(
+                user_id, conversation_id, task_id,
+                current_request=inspection_authority.RequestContext(user_id, get_token_from_request(request)))
+    except inspection_authority.AuthorityDenied as error:
+        raise _inspection_authority_error(error) from None
+    except inspection_authority.AuthorityUnknown:
+        return _inspection_unavailable("inspection_authority_unavailable", "巡检授权暂不可核实")
     return JSONResponse({"code": 0, "data": result}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/chat/conversations/{conversation_id}/background-inspections/{run_id}")
-def read_background_inspection(conversation_id: str, run_id: str, after: int = Query(0, ge=0, le=2**63-1),
+def read_background_inspection(conversation_id: str, run_id: str, request: Request,
+                               after: int = Query(0, ge=0, le=2**63-1),
                                user_id: int = Depends(authenticated_user_id)):
-    from backend.database import background_inspections
+    from backend.database import background_inspections, inspection_authority
 
     if settings.DIAGNOSIS_MYSQL_ENABLED:
         raise HTTPException(404)
-    with group_request():
-        result = background_inspections.read(user_id, conversation_id, run_id, after, include_answer=True)
+    try:
+        with group_request():
+            result = background_inspections.read(
+                user_id, conversation_id, run_id, after, include_answer=True,
+                current_request=inspection_authority.RequestContext(user_id, get_token_from_request(request)))
+    except inspection_authority.AuthorityDenied as error:
+        raise _inspection_authority_error(error) from None
+    except inspection_authority.AuthorityUnknown:
+        return _inspection_unavailable("inspection_authority_unavailable", "巡检授权暂不可核实")
     return {"code": 0, "data": result}
 
 
@@ -1090,6 +1207,8 @@ async def health():
 
 
 def validate_sqlite_startup_storage():
+    from backend.database import background_inspections
+
     with closing(get_db(must_exist=True, timeout=0.25)) as conn:
         # A read-only SQLite file can accept BEGIN IMMEDIATE. Exercise write permission without touching any rows.
         conn.execute("BEGIN IMMEDIATE")
@@ -1097,8 +1216,12 @@ def validate_sqlite_startup_storage():
         conn.execute("UPDATE sessions SET token=token WHERE 0")
         conn.execute("SELECT id, user_id, role, content, created_at, priority, chat_view_id FROM conversations LIMIT 0")
         conn.execute("SELECT id, user_id, account_name, platform, balance, daily_budget, status FROM ad_accounts LIMIT 0")
-        conn.execute("SELECT id, user_id, account_id, plan_name, status, impressions, clicks, cost, sales FROM ad_plans LIMIT 0")
+        conn.execute("SELECT id, user_id, account_id, plan_name, status, impressions, clicks, cost, sales, "
+                     "archived_at FROM ad_plans LIMIT 0")
         conn.execute("SELECT user_id, report_date, cost, impressions, clicks, sales FROM daily_reports LIMIT 0")
+        if background_inspections.configured_model() is not None:
+            conn.execute("SELECT worker_id, authority, protocol_version, expires_ns FROM inspection_worker_health LIMIT 0")
+            conn.execute("SELECT 1 FROM inspection_consumer_backoff LIMIT 0")
 
 
 @app.get("/api/ready")

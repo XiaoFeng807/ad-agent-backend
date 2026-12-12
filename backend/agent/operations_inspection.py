@@ -120,7 +120,7 @@ def _read(conn, user_id, conversation_id, name, target, windows, report=None):
     return {key: listing[key] for key in ("target", "title", "version")} if listing else None
 
 
-def publication_draft(job, inputs, artifact_id, provider, budget, *, authorize_draft):
+def publication_draft(job, inputs, artifact_id, provider, budget, *, authorize_draft, complete=None):
     from backend.agent import listing_inspection, listing_run
 
     spec = job["spec"]
@@ -133,8 +133,12 @@ def publication_draft(job, inputs, artifact_id, provider, budget, *, authorize_d
     for label, window in (("基准窗", sales["baseline"]), ("当前窗", sales["current"])):
         known = ""
         if window["units"] is None:
-            gaps.extend("销量缺报 " + point["date"] for point in window["days"] if point["units"] is None)
-            known = f"，已覆盖日期合计 {sum(point['units'] or 0 for point in window['days'])} 件"
+            gaps.extend("销量缺报 " + point["date"] for point in window["days"]
+                        if listings.sale_fact_state(point) == "missing")
+            gaps.extend("订单冲突未决 " + day for day in window.get("unresolved_days", ()))
+            confirmed = [point["units"] for point in window["days"] if listings.sale_fact_state(point) == "known"]
+            if confirmed:
+                known = f"，已覆盖日期合计 {sum(confirmed)} 件"
         lines.append(f"{label} {listing_run._coverage('销量', window)}{known}。")
     if report.get("gap"):
         gaps.append(report["gap"])
@@ -165,11 +169,13 @@ def publication_draft(job, inputs, artifact_id, provider, budget, *, authorize_d
         if len(grounded) < 5 or listings.missing_fact_fields({**facts, "facts": grounded}):
             gaps.append("缺少活动商品原文支持的五点或必需事实。")
         else:
-            authorize_draft()
+            if authorize_draft is not None:
+                authorize_draft()
             omissions = listing_inspection.check_fact_coverage(
                 {sku: {listing_run.CURRENT: {"result": listing},
                        listing_run.FACTS: {"result": {**facts, "facts": grounded}}}},
-                provider, spec["model"], budget, job["trace_id"]).get(sku)
+                provider, spec["model"], budget, job["trace_id"],
+                **({"complete": complete} if complete is not None else {})).get(sku)
             if omissions is None:
                 gaps.append("现有五点的事实覆盖尚待核验。")
             elif omissions:
@@ -248,9 +254,11 @@ def _summary(data):
         lines.append(f"\n**{sku}**")
         if sales := product["receipts"].get(SALES):
             result = sales["result"]
-            a, b = (result[key]["units"] for key in ("baseline", "current"))
+            a, b = ({"missing": "缺报", "unresolved": "订单冲突未决"}.get(listings.sale_fact_state(result[key]),
+                                                                          result[key]["units"])
+                    for key in ("baseline", "current"))
             change = result["units_change_pct"]
-            lines.append(f"销量 {a if a is not None else '缺报'} → {b if b is not None else '缺报'} 件"
+            lines.append(f"销量 {a} → {b} 件"
                          + (f"（{change:+.2f}%）" if change is not None else "")
                          + ("，入选。" if sku in data["selected_skus"] else "。"))
         for item in product["items"]:
@@ -481,11 +489,14 @@ def inspect(message, user_id, group, provider, model, budget, trace_id, sink, *,
             if sales is None:
                 gaps.append(_gap(sku, "sales_missing", ["缺少本轮两窗销量回执。"]))
             else:
-                days = [day["date"] for name in ("baseline", "current") for day in sales[name]["days"]
-                        if day["units"] is None]
-                if days:
-                    gaps.append(_gap(sku, "missing_dates", ["缺日报 " + day for day in days]))
-                elif sales["baseline"]["units"] == 0:
+                missing = [day["date"] for name in ("baseline", "current") for day in sales[name]["days"]
+                           if listings.sale_fact_state(day) == "missing"]
+                unresolved = [day for name in ("baseline", "current") for day in sales[name].get("unresolved_days", ())]
+                if missing:
+                    gaps.append(_gap(sku, "missing_dates", ["缺日报 " + day for day in missing]))
+                if unresolved:
+                    gaps.append(_gap(sku, "unresolved_dates", ["订单冲突未决 " + day for day in unresolved]))
+                if not (missing or unresolved) and sales["baseline"]["units"] == 0:
                     gaps.append(_gap(sku, "zero_baseline", ["基准窗已确认零销量，无法计算百分比降幅。"]))
             if sku in chosen and (report is None or report.get("gap")):
                 gaps.append(_gap(sku, "report_missing", [report["gap"] if report else "缺少本轮搜索词报表回执。"]))

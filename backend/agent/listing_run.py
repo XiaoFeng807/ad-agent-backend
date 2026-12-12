@@ -990,9 +990,7 @@ def _summary(evidence):
         before, after = metrics["baseline"], metrics["current"]
         lines.append(f"统计日期 {evidence['statistics_date']}（{evidence['sales_timezone']}）。")
         for label, window in (("基准窗口", before), ("当前窗口", after)):
-            missing = [point["date"] for point in window["days"] if point["units"] is None]
-            units = f"{window['units']} 件" if not missing else (
-                f"总量未知（覆盖 {window['covered_days']}/{len(window['days'])} 天，缺报 {'、'.join(missing)}）")
+            units = _coverage("", window) if window["units"] is None else f"{window['units']} 件"
             lines.append(f"{label} {window['start_date']} 至 {window['end_date']}，{units}。")
         change = metrics["units_change_pct"]
         if change is not None:
@@ -1040,6 +1038,12 @@ def _coverage(label, window):
     days = window["days"]
     count = f"覆盖 {window['covered_days']}/{len(days)} 天"
     if window["units"] is None:
-        missing = "、".join(day["date"] for day in days if day["units"] is None)
-        return f"{label}总量未知（{count}，缺报 {missing}）"
+        missing = "、".join(day["date"] for day in days if listings.sale_fact_state(day) == "missing")
+        unresolved = "、".join(window.get("unresolved_days", ()))
+        details = [count]
+        if missing:
+            details.append(f"缺报 {missing}")
+        if unresolved:
+            details.append(f"订单冲突未决 {unresolved}")
+        return f"{label}总量未知（{'，'.join(details)}）"
     return f"{label} {window['units']} 件（{count}）"
