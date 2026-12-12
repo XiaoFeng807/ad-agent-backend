@@ -19,8 +19,9 @@ from unittest.mock import patch
 
 import httpx
 
+from scripts.fixture_paths import AD_REVIEW
 from scripts.run_task27_t3 import Audit
-from scripts.task27_t3_fixture import ALERT, ARTIFACT, LATE as WINDOWS, OWNER, ROOT, digest
+from scripts.task27_t3_fixture import ALERT, ARTIFACT, LATE as WINDOWS, OWNER, digest
 from scripts.task27_t3a_fixture import BASE, CASES, MANIFEST, apply_variant
 from scripts.verify_task27 import dump, fixture
 from scripts.verify_task27_r1 import group_round
@@ -30,7 +31,7 @@ from scripts.verify_task27_t1 import METRICS, PLAN, receipts, server
 RULE = "search_knowledge"
 RULE_QUERY = "点击率下降复核 v1"
 DOWNSTREAM = "review_detail"
-REPRO = ROOT / "docs/task27-t3a/repro.json"
+REPRO = AD_REVIEW / "conditional_detail/repro.json"
 
 
 def load(path):

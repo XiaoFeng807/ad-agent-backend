@@ -53,14 +53,46 @@ langchain_study.md
 
 # Local task, career and experiment materials
 /output/
-/docs/task046/
-/docs/面试.md
-/docs/ENTERPRISE_READINESS.md
 /PROJECT_STATE.md
 /PROJECT_ROADMAP.md
 /OPEN_ISSUES.md
-/docs/criteo-recount.json
-/docs/task26-t2-collaboration-probes.json
-/docs/task27-t3/adjudication.json
-/docs/task27-t3a/adjudication.json
+/ENTERPRISE_REMEDIATION_TRACKER.md
+/DECISIONS.md
+/STYLE_GUIDE.md
+/TRACING_GUIDE.md
 *.log
+
+# Historical task folders, private notes and raw runs stay outside the guide.
+/docs/task*/
+/docs/TASK*.md
+/docs/面试.md
+/docs/ENTERPRISE_READINESS.md
+/docs/*_ACCEPTANCE.md
+/docs/ECOMMERCE_PRODUCT_PLAN.md
+/docs/STOREPILOT_GATEWAY_G*.md
+/docs/WORKBENCH_HANDOFF.md
+/docs/product-evidence/
+/docs/**/*.json
+/docs/**/*.jsonl
+/docs/**/*.sql
+/docs/**/*.tsv
+/docs/**/*.csv
+/docs/**/*.zip
+/docs/**/*.sqlite*
+/docs/**/*.db*
+/docs/**/OWNER-APPROVAL.md
+/docs/**/GUARDIAN-*.md
+
+# The public guides now live in their respective docs subdirectories.
+/API.md
+/ARCHITECTURE.md
+/DEPLOY.md
+/docs/REMOTE_DEMO.md
+/docs/SHOWCASE.md
+
+# Local screenshots and experiment output are not public fixtures.
+/docs/showcase/01-workbench.png
+/docs/showcase/04-listing-proposal.png
+/docs/showcase/05-listing-receipt.png
+/tests/fixtures/product_evidence/query-expansion-r4/r4.json
+/tests/fixtures/ad_review/cross_window/repro.json

@@ -1,6 +1,6 @@
 # API 接口文档
 
-FastAPI 启动后在 `/docs` 提供 OpenAPI。本文补充浏览器使用的 SSE、来源校验、审批和重放约定。[应用入口](fast_server.py) · [启动命令](DEPLOY.md)
+FastAPI 启动后在 `/docs` 提供 OpenAPI。本文补充浏览器使用的 SSE、来源校验、审批和重放约定。[应用入口](../../fast_server.py) · [启动命令](../deployment/README.md)
 
 [认证](#认证) · [店铺订单](#店铺订单sqlite) · [巡检订阅](#后台巡检订阅与事件sqlite) · [商品审批](#工作群商品运营本地-sqlite-测试) · [商品资料](#商品资料检索与原文) · [搜索词诊断](#工作台广告搜索词诊断) · [健康检查](#健康检查)
 
@@ -87,7 +87,7 @@ Amazon 只接收可确认的美国站卖家自发货订单。明确属于其他�
 | `GET /{run_id}` | 读已授权的运行状态、事件和可见答案。可用 `after` 从指定事件序号继续读取。 |
 | `GET /{run_id}/events` | SSE 推送，使用 `Last-Event-ID` 或 `after` 续读，浏览器断线后消费者可以继续执行。 |
 
-报表覆盖不足时巡检可以保存说明。证据齐备且订阅允许生成提案时，产物仍等待人工批准。[封闭 Compose 配置](DEPLOY.md#封闭运行与启动额度)
+报表覆盖不足时巡检可以保存说明。证据齐备且订阅允许生成提案时，产物仍等待人工批准。[封闭 Compose 配置](../deployment/README.md#封闭运行与启动额度)
 
 ## 商品资料检索与原文
 
@@ -100,11 +100,11 @@ SQLite 商品目录支持按授权店铺、站点和 SKU 查询当前有效资�
 
 `candidates` 用于查看召回排名。只有受支持的问题且必要原文齐全才返回 `evidence`。其余请求返回 `status=insufficient_evidence`，包括已授权但尚无有效资料的商品。未登录返回 401，越权商品、失效分块或不存在的分块返回 404。
 
-普通聊天和工作群可在 `POST /api/chat/stream` 中输入「商品资料：店铺 站点 SKU 问题」。目标不明确时，系统展示能从题面可靠匹配且当前可读的选项，或请用户提供店铺、站点和 SKU。选择后重新提交，服务端在检索前重验权限与活动版本。澄清提示和有效来源引用可在刷新后读回。[资料导入与版本切换](docs/product-evidence/README.md)
+普通聊天和工作群可在 `POST /api/chat/stream` 中输入「商品资料：店铺 站点 SKU 问题」。目标不明确时，系统展示能从题面可靠匹配且当前可读的选项，或请用户提供店铺、站点和 SKU。选择后重新提交，服务端在检索前重验权限与活动版本。澄清提示和有效来源引用可在刷新后读回。[资料导入与版本切换](../testing/product-evidence.md)
 
 普通聊天与工作群的历史回查按当前店铺读权和活动版本展示来源。引用失效时隐藏该来源及其版本元数据并显示失效提示。仍有效的引用、原问题和缺项说明保留。历史回执在读取时处理，响应使用 `Cache-Control: no-store`。
 
-无预配事实或引用规则的版本可通过已配置的 Provider 对候选原文逐项取证。服务端核验原文出处和适用条件，先显示支持的原文与链接，再列出缺少依据的子问题。原文回查和保存时使用当前会话、商品授权和活动版本。 [部署配置](DEPLOY.md#bge-与商品资料)
+无预配事实或引用规则的版本可通过已配置的 Provider 对候选原文逐项取证。服务端核验原文出处和适用条件，先显示支持的原文与链接，再列出缺少依据的子问题。原文回查和保存时使用当前会话、商品授权和活动版本。 [部署配置](../deployment/README.md#bge-与商品资料)
 
 ## 数据
 
@@ -189,7 +189,7 @@ AI 对话（Bearer）。请求 JSON 形如 `{ "message": "今天 ROAS 多少" }`
 
 普通聊天和工作群的记忆 `ttl` 必须为严格的 ASCII `YYYY-MM-DD` 合法日期，表示 **Asia/Shanghai 到期日零点起失效**。`ttl=2026-11-13` 在北京时间 11 月 12 日 23:59:59 有效，11 月 13 日 00:00:00 起无效。写入按北京时间当日加 30 天生成到期日；召回与清理共用同一校验，缺失、错误格式、不存在的日期和无法解析的值一律拒绝，清理时删除，不依赖服务器本地时区。
 
-SQLite 初始化幂等创建关联表，不从旧消息猜测配对。无法证明同轮的旧向量退出召回，聊天原文及历史 API 保留；只有已有可靠 SQL 关联的问答允许重新索引。工作群继续以已完成的 `run_id` 证明同轮。MySQL R2 普通聊天须先显式执行幂等升级 [mysql_task25_schema.sql](scripts/mysql_task25_schema.sql)；原五参数 `save_message` 及原 `save_conversation` 调用保持兼容，未提供关联的旧调用只保存历史，不获得向量索引资格。
+SQLite 初始化幂等创建关联表，不从旧消息猜测配对。无法证明同轮的旧向量退出召回，聊天原文及历史 API 保留；只有已有可靠 SQL 关联的问答允许重新索引。工作群继续以已完成的 `run_id` 证明同轮。MySQL R2 普通聊天须先显式执行幂等升级 [mysql_task25_schema.sql](../../scripts/mysql_task25_schema.sql)；原五参数 `save_message` 及原 `save_conversation` 调用保持兼容，未提供关联的旧调用只保存历史，不获得向量索引资格。
 
 #### 持久工作群
 
@@ -220,11 +220,11 @@ SQLite 初始化幂等创建关联表，不从旧消息猜测配对。无法证�
 - 换计划时，移出的计划须在原组合内，加入的计划须与原两条不同。服务端在预览和确认时查询计划归属，未知计划和非本人计划均返回 422 和同一错误正文。确认保留原日期、规则、告警及独立复核要求，历史变更事件为 `kind:"plan_change"` 并记录新旧组合。范围外的指标调用返回 `effective_plan_ids` 和 `effective_dates`，详情查询依据新轮的同轮证据和入选结果准入。
 - 接收请求时读取该群已提交的历史。群内一次接收一轮，多个群可并发。Worker 接收任务单、授权工具及本轮引用的证据。群向量记忆按属主、会话和本轮消息边界过滤，随后核对有效 TTL，并回查已完成 `run_id` 的同轮问答及全文摘要校验值。无群归属的旧向量仅在兼容入口且可证明同轮时参与召回。
 - `entries` 的 `kind` 包括 `user`、`assistant`、`worker` 和 `change`。`entry_id` 用于回放去重。原历史使用 `legacy:<消息 ID>`，新增条目使用 `entry:<条目 ID>`，新增条目按服务端递增 ID 排序。Worker 事件包括 `queued`、`waiting`、`dispatched`、`tool_started`、`receipt`、`review_inputs`、`failed`、`succeeded` 和 `reclaimed`。新事件以 `run_id` 和服务端分配的 `task_label` 标识任务，并附适用的依赖、Worker、工具调用及产物标识。`tool_started` 记录通过校验后发起的读取，`runtime_call_id` 可与对应回执核对。`runs[].status` 可为 `running`、`completed`、`superseded`、`error` 或 `interrupted`。带 `has_evidence: true` 的答案可通过对应轮次的依据入口回读。
-- SQLite 启动时幂等建立会话表。隔离 MySQL 先完成 R2 安装或导入，再由演练库管理员应用 [TASK-027 SQL](scripts/mysql_task27_schema.sql)。普通聊天应用账号须能 SELECT 会话表并 INSERT 三张会话表，同时需要 UPDATE `chat_groups` 和 `chat_group_runs`。未安装扩展的 R2 演练继续使用兼容普通聊天。
+- SQLite 启动时幂等建立会话表。隔离 MySQL 先完成 R2 安装或导入，再由演练库管理员应用 [TASK-027 SQL](../../scripts/mysql_task27_schema.sql)。普通聊天应用账号须能 SELECT 会话表并 INSERT 三张会话表，同时需要 UPDATE `chat_groups` 和 `chat_group_runs`。未安装扩展的 R2 演练继续使用兼容普通聊天。
 - 已安装工作群的 MySQL 演练库可重新应用上述 SQL 添加 `chat_group_run_requests`。有键的工作群提交要求应用账号可对该表 SELECT 和 INSERT。
 - 原 `conversations` 行按属主映射至稳定的「历史聊天」，消息主键和原文保留。无 `conversation_id` 的 SSE、旧历史和 WebSocket 仍访问原消息表。群页面从「历史聊天」发起的新轮次使用群存储。诊断请求使用原有独立任务契约。
 - 持久工作群支持两条明确 `#计划ID`、同一绝对日期窗及一个 CTR 百分比阈值的条件读取，例如「仅在确认恰好一条计划的 CTR 达到 20% 时，再查该计划名称、状态和日预算」。服务端固定本轮条件，并按已核验回执计算 CTR。主 Agent 与 Worker 仅在两条指标均可判定、且恰好一条符合条件时读取该计划一次。检测到条件但参数不明确时，请求澄清。条件未核实时，回复列出已核验指标和缺项。该规则使用有明确边界的首版请求语法。
-- 工作群的多窗复核请求支持两条 `#计划ID`、等长且互不重叠的基准窗与当前窗、明确的点击率下降复核规则版本，以及「清单确定后，只读取入选计划的详情」的前提。详情读取前核对四份计划窗口回执和精确版本规则，按已核验指标复算入选目标。若请求声明严重 CTR 告警前提，也须核实本轮本人未读严重 CTR 告警。主 Agent 和 Worker 使用同一准入，每个入选计划详情最多读取一次。已识别但参数不齐时先澄清。缺项时列出可核验的证据并暂缓清单。 [交接与结果实拍](docs/SHOWCASE.md)
+- 工作群的多窗复核请求支持两条 `#计划ID`、等长且互不重叠的基准窗与当前窗、明确的点击率下降复核规则版本，以及「清单确定后，只读取入选计划的详情」的前提。详情读取前核对四份计划窗口回执和精确版本规则，按已核验指标复算入选目标。若请求声明严重 CTR 告警前提，也须核实本轮本人未读严重 CTR 告警。主 Agent 和 Worker 使用同一准入，每个入选计划详情最多读取一次。已识别但参数不齐时先澄清。缺项时列出可核验的证据并暂缓清单。 [交接与结果实拍](../showcase/README.md)
 - 多窗复核仅余一次模型调用时，若还有合格详情待查且工具额度可用，最后一次请求只提供 `get_plan_detail`，模型输入由服务端生成，包含待查计划和本轮采信的指标及指定版本规则产物标识。结构化调用仍须通过本轮准入，最终答复直接使用核验回执。查询失败时，文本说明详情未取得，JSON 在适用时附 `detail_failed_plan_ids`。
 
 #### 普通聊天的动态委派
@@ -361,7 +361,7 @@ data: {"type":"done","task_id":"a1b2c3d4e5f6478899aabbccddeeff00","trace_id":"4d
 
 从仓库根目录执行 `python -B -X utf8 -m scripts.run_real_diagnosis --embedding fixed` 可用隔离库和测试用户走同一 ASGI 登录、SSE、确认与回读路由。每轮保留真实 SDK 请求模型、工具 schema/回执及 Trace，收到终态时立即回读数据库，验证回复和提案已提交。续问换池恢复原任务；确认第一轮后 GET 必须仍返回第一轮窗口、引用、缺项和源 Trace。没有新增联调专用 HTTP 接口。
 
-已用真实 DeepSeek `deepseek-flash` 完成公开计划指标两轮、第一轮确认与回读。固定嵌入用于隔离检索依赖。真实模型与离线 SDK 捕获分别记录。 [独立联调脚本](scripts/run_real_diagnosis.py)
+已用真实 DeepSeek `deepseek-flash` 完成公开计划指标两轮、第一轮确认与回读。固定嵌入用于隔离检索依赖。真实模型与离线 SDK 捕获分别记录。 [独立联调脚本](../../scripts/run_real_diagnosis.py)
 
 #### 计划历史指标工具与诊断证据
 
@@ -413,7 +413,7 @@ data: {"type":"done","task_id":"a1b2c3d4e5f6478899aabbccddeeff00","trace_id":"4d
 
 对于归属或报表范围已失效且缺少整组核验结果的旧诊断，通用 `GET /api/chat/conversations/{conversation_id}/runs/{run_id}/evidence` 的 `data.items[]` 与专用详情的 `item` 均返回 `attribution: "unavailable"`、`metrics: null` 和空的 `row_locations`。可识别的原商品指标通过各自的 `historical` 字段返回。
 
-在仓库根目录启动手动测试，准备仓库现有 GLM 配置，执行 `python -m scripts.accept_search_terms demo --output-dir logs/search-terms-demo`。用控制台给出的临时测试账号进入工作台，新建会话后上传 [冻结报表](tests/fixtures/search_terms/report.csv)，选择 `SP-LUNCH`，并提交 [冻结题面](tests/fixtures/search_terms/frozen.json)。验收依次执行 `python -m scripts.accept_search_terms fixed --output-dir logs/search-terms-run` 和 `python -m scripts.accept_search_terms live --output-dir logs/search-terms-run`，使用已安装的 Edge 和仓库 Playwright 运行环境。每次选择新的输出目录。
+在仓库根目录启动手动测试，准备仓库现有 GLM 配置，执行 `python -m scripts.accept_search_terms demo --output-dir logs/search-terms-demo`。用控制台给出的临时测试账号进入工作台，新建会话后上传 [冻结报表](../../tests/fixtures/search_terms/report.csv)，选择 `SP-LUNCH`，并提交 [冻结题面](../../tests/fixtures/search_terms/frozen.json)。验收依次执行 `python -m scripts.accept_search_terms fixed --output-dir logs/search-terms-run` 和 `python -m scripts.accept_search_terms live --output-dir logs/search-terms-run`，使用已安装的 Edge 和仓库 Playwright 运行环境。每次选择新的输出目录。
 
 ### WebSocket /ws/chat
 路由约定连接后发送 `{ "token": "...", "message": "今天 ROAS 多少" }`，响应消息类型为 `thinking`、`text`、`error` 或 `done`。该兼容路由的鉴权和连接生命周期尚待验证。工作台使用 `POST /api/chat/stream`。
@@ -424,7 +424,7 @@ data: {"type":"done","task_id":"a1b2c3d4e5f6478899aabbccddeeff00","trace_id":"4d
 无需登录，返回 HTTP 200，`data.status` 为 `ok`，`data.version` 为 `3.0.0`。
 
 ### GET /api/ready
-无需登录。启动完成、JWT 可用且基础存储检查通过时返回 200 和 `data.status="ready"`。暂不可用时返回 503 和 `data.status="not_ready"`。该探针只检查应用基础就绪。[探针与环境说明](DEPLOY.md#存活与就绪)
+无需登录。启动完成、JWT 可用且基础存储检查通过时返回 200 和 `data.status="ready"`。暂不可用时返回 503 和 `data.status="not_ready"`。该探针只检查应用基础就绪。[探针与环境说明](../deployment/README.md#存活与就绪)
 
 ## 知识库
 

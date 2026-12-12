@@ -13,6 +13,7 @@ from unittest.mock import patch
 from backend.database import database
 from backend.rag import product_evidence as rag
 from scripts.eval_product_query_expansion import FROZEN_SHA256, group_summary, report_row, search
+from scripts.fixture_paths import ROOT
 from scripts.product_evidence import FIXTURES, import_pack, rank_locations, use_sandbox, write_json
 
 R4 = FIXTURES / "query-expansion-r4"
@@ -45,7 +46,7 @@ def check_inputs(stage):
     assert len({q["id"] for q in questions}) == len(questions)
     if stage == "frozen":
         freeze = json.loads((R4 / "freeze.json").read_bytes())
-        query_module = FIXTURES.parents[1] / "backend/rag/product_query_expansion.py"
+        query_module = ROOT / "backend/rag/product_query_expansion.py"
         assert freeze == {
             "model": rag.BGE_ID, "development_sha256": digest(R4 / "development.jsonl"),
             "query_expansion_sha256": sha256(query_module.read_text(encoding="utf-8").encode()).hexdigest(),

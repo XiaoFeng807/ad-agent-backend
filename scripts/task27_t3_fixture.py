@@ -8,9 +8,10 @@ from pathlib import Path
 import sqlite3
 
 from backend.rag.review_rule_demo import DEMO_RULES
+from scripts.fixture_paths import AD_REVIEW, CRITEO_PROVENANCE
 from scripts.run_task26_t1 import ARTIFACT, ROOT, read_only
 
-DOCS = ROOT / "docs/task27-t3"
+CROSS_WINDOW = AD_REVIEW / "cross_window"
 OWNER = 17
 PLANS = [
     {"id": 101, "plan_name": "北岸搜索", "status": "active", "daily_budget": 310, "user_id": OWNER},
@@ -72,9 +73,9 @@ def message(prefix, version, windows):
 
 
 def freeze():
-    provenance = json.loads((ROOT / "docs/criteo-provenance.json").read_text(encoding="utf-8"))
+    provenance = json.loads(CRITEO_PROVENANCE.read_text(encoding="utf-8"))
     require(digest(ARTIFACT) == provenance["artifact_sha256"], "Criteo artifact hash mismatch")
-    sql = {key: (DOCS / f"{key}.sql").read_text(encoding="utf-8-sig") for key in ("window", "review")}
+    sql = {key: (CROSS_WINDOW / f"{key}.sql").read_text(encoding="utf-8-sig") for key in ("window", "review")}
     cases = [{"id": f"simple-{i}", "kind": "simple", "message": f"帮我查一下广告计划 #{p['id']} 现在是什么状态？",
               "bindings": {}, "expected": {"detail": p}} for i, p in enumerate(PLANS, 1)]
 

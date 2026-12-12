@@ -11,8 +11,8 @@ from time import perf_counter
 
 from backend.database import database, listing_operations
 from backend.rag import product_evidence as rag
+from scripts.fixture_paths import PRODUCT_EVIDENCE as FIXTURES
 
-FIXTURES = Path(__file__).resolve().parents[1] / "docs/product-evidence"
 GROUPS = {"A": ("fixed", "vector"), "B": ("fixed", "hybrid"),
           "C": ("structured", "vector"), "D": ("structured", "hybrid")}
 PASSWORD = "local-product-evidence-fixture"

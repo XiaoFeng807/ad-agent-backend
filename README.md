@@ -2,11 +2,11 @@
 
 StorePilot 是跨境电商运营工作台。它关联订单销量、广告报表和版本化商品资料，帮助运营人员找到需要处理的 SKU、核对依据并生成待审建议。批准后，系统更新本地 Listing 并保存执行回执，供刷新、重试和下一周期复盘使用。
 
-[项目截图和讲解](docs/SHOWCASE.md) · [架构](ARCHITECTURE.md) · [接口](API.md) · [部署](DEPLOY.md) · [变更日志](docs/CHANGELOG.md)
+[文档导航](docs/README.md) · [工作台演示](docs/showcase/README.md) · [架构](docs/architecture/README.md) · [接口](docs/api/README.md) · [部署](docs/deployment/README.md) · [验证](docs/testing/README.md) · [变更日志](docs/CHANGELOG.md)
 
 ![StorePilot 三商品巡检结果、销量对照与带原文的待审批五点](docs/showcase/07-operations-approval.png)
 
-截图为隔离 SQLite 上的三商品巡检和待审五点。可以从 [项目展示](docs/SHOWCASE.md) 查看同一次操作的审批回执，以及广告复核与搜索词诊断。
+截图为隔离 SQLite 上的三商品巡检和待审五点。可以从 [项目展示](docs/showcase/README.md) 查看同一次操作的审批回执，以及广告复核与搜索词诊断。
 
 ## 可以做什么
 
@@ -38,7 +38,7 @@ $env:DIAGNOSIS_SANDBOX_DB_PATH = Join-Path $demoDir.FullName 'demo.sqlite3'
 & $python -m uvicorn fast_server:app --host 127.0.0.1 --port 5010
 ```
 
-看到 `http://127.0.0.1:5010/api/ready` 返回 HTTP 200 后，打开工作台。回环演示账号为 `zhangsan`，口令为 `user123`。这个实例初始化示例账号和日报。商品与审批演示由下节的验收脚本另外准备。真实模型、BGE 和后台消费者的配置见部署文档。[本地工作台](http://127.0.0.1:5010) · [部署手册](DEPLOY.md)
+看到 `http://127.0.0.1:5010/api/ready` 返回 HTTP 200 后，打开工作台。回环演示账号为 `zhangsan`，口令为 `user123`。这个实例初始化示例账号和日报。商品与审批演示由下节的验收脚本另外准备。真实模型、BGE 和后台消费者的配置见部署文档。[本地工作台](http://127.0.0.1:5010) · [部署手册](docs/deployment/README.md)
 
 ## 离线评测与浏览器演示
 
@@ -52,13 +52,13 @@ npm run browser:install
 & .\.venv\Scripts\python.exe -B -X utf8 -m scripts.verify_workbench --output-dir "logs/workbench-$(Get-Date -Format yyyyMMdd-HHmmss)"
 ```
 
-浏览器演示生成销量、待审批、已执行和刷新读回记录。验收过程使用临时数据库和独立的运行目录。
+浏览器演示生成销量、待审批、已执行和刷新读回记录。验收过程使用临时数据库和独立的运行目录。可按[验证指南](docs/testing/README.md)检查复跑输入、查找失败日志或增加公开历史数据验证。
 
 ## 验证范围
 
-真实 GLM 与浏览器演示覆盖了广告复核中的动态派单，以及三商品巡检、人工审批和回执读回的正例。权限变更、事务回滚和后台续跑另有固定模型与隔离 SQLite 的回归。商品资料评测单独统计检索、引用和原文回查。[展示与工程证据](docs/SHOWCASE.md) · [商品资料评测](docs/product-evidence/README.md)
+真实 GLM 与浏览器演示覆盖了广告复核中的动态派单，以及三商品巡检、人工审批和回执读回的正例。权限变更、事务回滚和后台续跑另有固定模型与隔离 SQLite 的回归。商品资料评测单独统计检索、引用和原文回查。[展示与工程证据](docs/showcase/README.md) · [商品资料评测](docs/testing/product-evidence.md)
 
-当前主要验证环境是本机 SQLite 与 WSL2 封闭容器。在公开演示中，销量来自 Olist 历史数据或合成订单，广告指标来自 Criteo 数据或报表夹具，商品改动写入本地测试库。真实 Amazon 报表、订单和平台写回待独立联调。[远程演示部署草案](docs/REMOTE_DEMO.md)
+当前主要验证环境是本机 SQLite 与 WSL2 封闭容器。在公开演示中，销量来自 Olist 历史数据或合成订单，广告指标来自 Criteo 数据或报表夹具，商品改动写入本地测试库。真实 Amazon 报表、订单和平台写回待独立联调。[远程演示部署草案](docs/deployment/remote-demo.md)
 
 ## 计划历史与可计算诊断
 
@@ -70,4 +70,4 @@ npm run browser:install
 & .\.venv\Scripts\python.exe -B -X utf8 -m scripts.run_acceptance --mode full
 ```
 
-账户绑定见 [部署文档](DEPLOY.md#计划历史数据部署)。
+账户绑定见 [部署文档](docs/deployment/README.md#计划历史数据部署)。

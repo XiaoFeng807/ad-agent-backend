@@ -13,13 +13,14 @@ import random
 import sqlite3
 from tempfile import mkdtemp
 
+from scripts.fixture_paths import CRITEO_PROVENANCE, PLAN_METRICS
 from scripts.run_task26_t1 import ARTIFACT, ROOT, read_only
 
 
 RAW = ROOT / "data/public/criteo/criteo_attribution_dataset.tsv.gz"
-PROVENANCE = ROOT / "docs/criteo-provenance.json"
+PROVENANCE = CRITEO_PROVENANCE
 OUTPUT = ROOT / "logs/task26-t2"
-SAMPLE = ROOT / "docs/task26-t2-samples.json"
+SAMPLE = PLAN_METRICS / "samples.json"
 SEED = 2602009
 SQL = """
 WITH RECURSIVE starts(i, day) AS (

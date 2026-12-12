@@ -15,6 +15,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
+from scripts.fixture_paths import CRITEO_PROVENANCE
 from scripts.acceptance_worker import EXPECTED
 
 
@@ -49,7 +50,7 @@ def verify_artifact(artifact):
     artifact = Path(artifact).resolve()
     if not artifact.is_file():
         raise ValueError(f"missing public aggregate: {artifact}; see README public-data import steps")
-    reference = json.loads((ROOT / "docs/criteo-provenance.json").read_text(encoding="utf-8"))
+    reference = json.loads(CRITEO_PROVENANCE.read_text(encoding="utf-8"))
     with artifact.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if digest != reference["artifact_sha256"]:

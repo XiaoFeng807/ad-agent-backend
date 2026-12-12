@@ -16,6 +16,7 @@ from threading import Thread
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from scripts.fixture_paths import CRITEO_PROVENANCE
 from scripts.run_real_diagnosis import CheckFailed, Redactor, SDKWireAudit, require
 
 
@@ -33,7 +34,7 @@ def read_only(path):
 
 def metrics_fixture(directory, missing, windows=WINDOWS):
     source_hash = hashlib.sha256(ARTIFACT.read_bytes()).hexdigest()
-    provenance = json.loads((ROOT / "docs/criteo-provenance.json").read_text(encoding="utf-8"))
+    provenance = json.loads(CRITEO_PROVENANCE.read_text(encoding="utf-8"))
     require(source_hash == provenance["artifact_sha256"], "unexpected_public_artifact_hash")
     path = directory / "history.sqlite3"
     shutil.copyfile(ARTIFACT, path)

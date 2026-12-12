@@ -15,11 +15,11 @@ from backend.rag import product_chat_search as chat, product_evidence as rag
 from scripts import eval_product_generalization_t1 as t1
 from scripts.eval_product_query_expansion_r4 import check_inputs, digest
 from scripts.eval_product_r5 import loopback
+from scripts.fixture_paths import ROOT
 from scripts.product_evidence import FIXTURES, import_pack, p95, use_sandbox, write_json
 from scripts.verify_product_evidence import CHUNKS, login
 
 PACK = t1.PACK / "r3"
-ROOT = FIXTURES.parents[1]
 FOCUS = {"S02": 0, "S04": 0, "S05": 0, "M05": 0, "M09": 1}
 VARIANTS = {"r2": "none", "aliases": "aliases", "split": "parts", "r3": "both"}
 

@@ -2,17 +2,17 @@
 
 ## 本地运行
 
-首次体验使用 README 的独立演示库。日常业务实例使用 `business` 模式和自己的数据库。Python 3.12 的依赖由锁文件提供，浏览器验收另需 Node.js 22+ 与 npm 10+。[从空环境启动演示](README.md#本地启动)
+首次体验使用 README 的独立演示库。日常业务实例使用 `business` 模式和自己的数据库。Python 3.12 的依赖由锁文件提供，浏览器验收另需 Node.js 22+ 与 npm 10+。[从空环境启动演示](../../README.md#本地启动)
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn fast_server:app --host 127.0.0.1 --port 5010
 ```
 
-统一入口为 `fast_server:app`。打开首页前先检查 `/api/ready`，接口文档在 `/docs`。新建业务库只有 schema，账号和业务数据需另行准备。[远程演示部署草案](docs/REMOTE_DEMO.md)
+统一入口为 `fast_server:app`。打开首页前先检查 `/api/ready`，接口文档在 `/docs`。新建业务库只有 schema，账号和业务数据需另行准备。[远程演示部署草案](remote-demo.md)
 
 ## 环境变量
 
-已有 `.env` 可直接编辑。新环境从 [环境变量示例](.env.example) 创建，凭据只放在服务端。给每个运行实例生成独立的 JWT 签名密钥。
+已有 `.env` 可直接编辑。新环境从 [环境变量示例](../../.env.example) 创建，凭据只放在服务端。给每个运行实例生成独立的 JWT 签名密钥。
 
 ```powershell
 if (!(Test-Path '.env')) { Copy-Item .env.example .env }
@@ -56,13 +56,13 @@ SQLite 就绪检查打开现存文件，读取登录、普通会话、广告账�
 .\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')"
 ```
 
-`PRODUCT_R4_CPU_ENABLED` 默认启用。设为 `0` 后重启可回到旧 CPU 召回。GPU 重排默认关闭，只有同时开功能和配置账号名单时才参与。支持从 GPU 超时回到当前启用的 CPU 路径。通过 SSE 的引用、历史和原文接口核对结果。商品资料的合成样例和导入命令见[复跑说明](docs/product-evidence/README.md)。
+`PRODUCT_R4_CPU_ENABLED` 默认启用。设为 `0` 后重启可回到旧 CPU 召回。GPU 重排默认关闭，只有同时开功能和配置账号名单时才参与。支持从 GPU 超时回到当前启用的 CPU 路径。通过 SSE 的引用、历史和原文接口核对结果。商品资料的合成样例和导入命令见[复跑说明](../testing/product-evidence.md)。
 
-`PRODUCT_EVIDENCE_MODEL_ADMISSION_ENABLED` 默认启用。没有匹配的预配引用规则时，已配置密钥的 Provider 可参与逐项选引与复核。模型输入来自本轮经过权限及活动版本检查的候选，实际调用受本轮预算控制。服务端检查选用的原文、适用条件和出处，再呈现结果与缺项。将开关设为 `0` 可关闭模型准入。Mock 或未配置密钥时使用离线路径。[公开样本与复跑](docs/product-evidence/README.md)
+`PRODUCT_EVIDENCE_MODEL_ADMISSION_ENABLED` 默认启用。没有匹配的预配引用规则时，已配置密钥的 Provider 可参与逐项选引与复核。模型输入来自本轮经过权限及活动版本检查的候选，实际调用受本轮预算控制。服务端检查选用的原文、适用条件和出处，再呈现结果与缺项。将开关设为 `0` 可关闭模型准入。Mock 或未配置密钥时使用离线路径。[公开样本与复跑](../testing/product-evidence.md)
 
 ## 计划历史数据部署
 
-按 [README](README.md#计划历史与可计算诊断) 导入并核验 Criteo 聚合文件，再设置 `PLAN_METRICS_DB_PATH`，以同一业务实例绑定本人计划。公开样本用于离线验证指标，原始文件和业务数据库均通过部署环境取得或生成。
+按 [README](../../README.md#计划历史与可计算诊断) 导入并核验 Criteo 聚合文件，再设置 `PLAN_METRICS_DB_PATH`，以同一业务实例绑定本人计划。公开样本用于离线验证指标，原始文件和业务数据库均通过部署环境取得或生成。
 
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.bind_plan_metrics <业务SQLite路径> <聚合SQLite路径> --plan-id <本地计划ID> --owner-id <属主ID> --source-plan-id <来源计划ID>
@@ -70,8 +70,8 @@ SQLite 就绪检查打开现存文件，读取登录、普通会话、广告账�
 
 ## 验收与真实模型
 
-- `python -m scripts.run_acceptance --mode core` 运行离线统一门禁。浏览器依赖和安装命令见 [README](README.md#离线评测与浏览器演示)。`--mode full` 另需已核验的 Criteo 聚合文件。
-- `python -m scripts.verify_workbench --output-dir logs/workbench-replay` 在隔离 SQLite 中复跑工作台、销量、人工批准及刷新读回。演示截图见[项目展示](docs/SHOWCASE.md)。
+- `python -m scripts.run_acceptance --mode core` 运行离线统一门禁。浏览器依赖和安装命令见 [README](../../README.md#离线评测与浏览器演示)。`--mode full` 另需已核验的 Criteo 聚合文件。
+- `python -m scripts.verify_workbench --output-dir logs/workbench-replay` 在隔离 SQLite 中复跑工作台、销量、人工批准及刷新读回。演示截图见[项目展示](../showcase/README.md)。
 - `python -m scripts.accept_task45_t3 --browser-smoke --output-dir logs/inspection-fixed` 运行三商品只读巡检固定场景。配置真实 GLM 后，用 `--fixed-results logs/inspection-fixed --output-dir logs/inspection-live` 单独记录真实模型阶段。
 - `python -m scripts.run_real_diagnosis --preflight --embedding fixed` 预检隔离诊断配置，通过后去掉 `--preflight` 运行真实模型。 `fixed` 仅替换嵌入。
 - Node.js 测试可设置 `AD_BROWSER_CHANNEL=msedge` 使用本机 Edge，或用 `PLAYWRIGHT_BROWSERS_PATH=0` 与 `npm run browser:install` 使用锁定的 Playwright Chromium。
@@ -107,7 +107,7 @@ dc=(docker compose --env-file /dev/null -p storepilot-sealed -f docker-compose.y
 curl -fsS http://127.0.0.1:15046/api/ready
 ```
 
-基本启动后可以通过已授权群订阅订单销量发布。多 Web 拓扑经过 Envoy 时，启动额度按认证账号在共享 SQLite 文件内占额。各 Web 使用相同额度配置、业务卷和签名密钥。网关负责速率检查，工作群在途名额由业务准入控制。[网关运行配置](deploy/storepilot-gateway/) · [账号额度实现](backend/agent/start_rate.py)
+基本启动后可以通过已授权群订阅订单销量发布。多 Web 拓扑经过 Envoy 时，启动额度按认证账号在共享 SQLite 文件内占额。各 Web 使用相同额度配置、业务卷和签名密钥。网关负责速率检查，工作群在途名额由业务准入控制。[网关运行配置](../../deploy/storepilot-gateway/) · [账号额度实现](../../backend/agent/start_rate.py)
 
 ## 备份与恢复
 
@@ -119,4 +119,4 @@ python -m scripts.sqlite_store_backup verify /path/to/new-backup
 python -m scripts.sqlite_store_backup restore /path/to/new-backup /path/to/new-instance
 ```
 
-外部演示使用专用实例及证据走查，MySQL R2 仅覆盖文档所列的诊断演练和有限投影。[远程演示部署草案](docs/REMOTE_DEMO.md) · [MySQL 演练接口](API.md#数据库运行模式)
+外部演示使用专用实例及证据走查，MySQL R2 仅覆盖文档所列的诊断演练和有限投影。[远程演示部署草案](remote-demo.md) · [MySQL 演练接口](../api/README.md#数据库运行模式)

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from statistics import median
 
+from scripts.fixture_paths import PLAN_METRICS
 from scripts.run_task26_t2 import LIMIT
 from scripts.run_task26_t1 import read_only
 from scripts.task26_t2_replay import ARTIFACT, OUTPUT, PROVENANCE, ROOT, SAMPLE, ctr, read_json, sha, write_json
@@ -494,7 +495,7 @@ def main():
                 rows.append(score(case, path.resolve(), conn, provenance))
             else:
                 rows.append({**case, "attempted": False, "passed": False, "issues": ["missing_formal_archive"]})
-    adjudication_path = ROOT / "docs/task26-t2-adjudication.json"
+    adjudication_path = PLAN_METRICS / "adjudication.json"
     if adjudication_path.exists():
         decisions = read_json(adjudication_path)
         for row in rows:

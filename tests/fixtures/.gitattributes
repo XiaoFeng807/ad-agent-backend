@@ -1,0 +1,4 @@
+# Preserve byte hashes for archived inputs on Windows and Linux.
+ad_review/** -text
+plan_metrics/** -text
+product_evidence/** -text

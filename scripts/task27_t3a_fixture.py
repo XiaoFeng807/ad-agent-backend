@@ -4,14 +4,15 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 
-from scripts.task27_t3_fixture import DOCS, ROOT, digest, require, write
+from scripts.fixture_paths import AD_REVIEW
+from scripts.task27_t3_fixture import CROSS_WINDOW, digest, require, write
 
 VARIANT = "t3a"
 CASE_CAP = 12
 RUN_CAP = 36
 CASES = ("branch-1", "swap-1", "gap-1")
-BASE = DOCS / "frozen.json"
-MANIFEST = ROOT / "docs/task27-t3a/frozen-messages.json"
+BASE = CROSS_WINDOW / "frozen.json"
+MANIFEST = AD_REVIEW / "conditional_detail/frozen-messages.json"
 ORIGINAL_SUFFIX = (
     "请把清单内计划的编号、名称、当前状态和日预算写在清单中。"
     "证据有缺项时请保留可核实的窗口和条文，说明具体缺项并暂缓出清单。"

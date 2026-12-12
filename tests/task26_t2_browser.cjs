@@ -8,7 +8,7 @@ const readline = require('node:readline');
 const {chromium} = require('playwright');
 const {browserOptions} = require('./browser_options.cjs');
 const samplePath = process.env.AD_TASK26_SAMPLE && path.resolve(process.env.AD_TASK26_SAMPLE);
-const sample = require(samplePath || '../docs/task26-t2-samples.json');
+const sample = require(samplePath || './fixtures/plan_metrics/samples.json');
 
 async function exercise(browser, origin, caseRow, directory) {
   const result = {id: caseRow.id, browser: browser.version()};

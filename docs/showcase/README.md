@@ -6,21 +6,21 @@
 
 用户发起三商品巡检。工作台比较相同的两个七日窗，选中销量从 77 降至 36 件的保温袋，并展示待审批的五条英文卖点。点开一条就能回查对应原文。换销量后入选对象随之改变，缺日报或关键事实时暂停生成提案。
 
-![三商品巡检结果和待审批卖点，右侧展开商品原文](showcase/07-operations-approval.png)
+![三商品巡检结果和待审批卖点，右侧展开商品原文](07-operations-approval.png)
 
 审批前商品原样。批准后仅入选商品的五点被更新，版本从 3 升到 4。独立 GET、刷新和重复确认均读回同一条回执。复盘按原基准窗和批准后七个完整日展示 77 件与 49 件。这两个观测值用于验证复盘口径，修改效果仍需用实际业务数据评估。
 
-![刷新后读取实际版本、执行回执和下一周期销量](showcase/08-operations-followup.png)
+![刷新后读取实际版本、执行回执和下一周期销量](08-operations-followup.png)
 
 以上两图来自 Edge 固定回放。真实 GLM 正例也完成了巡检到复盘，模型选择直查。另一个本地回归中，提案按 30 件生成后订单更正为 37 件，首次批准返回 409，商品与回执均无增量。仍有读权的运营人员可以看到更正原因。
 
 ## 2. 主 Agent 如何派单与交接
 
-![新版工作台中真实 GLM 派单，独立复核等待具体 Agent 和证据](showcase/02-review-waiting.png)
+![新版工作台中真实 GLM 派单，独立复核等待具体 Agent 和证据](02-review-waiting.png)
 
 图为新版工作台的真实 GLM 与 Edge 实拍。主 Agent 同批分派四项任务，两位 Agent 分别查 #101、#103 的两窗指标，一位检索指定版本规则。独立复核任务在对话内列出等待的 Agent，以及各自要交回的日期窗、曝光、点击、CTR 或规则原文。
 
-![同一轮复核接收四份指标和一份规则后完成](showcase/03-review-completed.png)
+![同一轮复核接收四份指标和一份规则后完成](03-review-completed.png)
 
 同一轮的证据齐备后，页面显示「已接收 4 份指标、1 份规则」。复核 Agent 只读取入选计划 #103 的详情，结论下方可打开分析依据。实测用公开历史指标和沙箱计划，暂停建议仍待审批。
 
@@ -28,13 +28,13 @@
 
 用户上传报表并确认商品归属。`12L lunch bag` 有 30 次点击和 4 单，商品原文支持 12 L，而原标题遗漏了容量。工作台展示建议、报表原行和新旧标题，允许编辑并复制校验通过的草案。图中是刷新后重新打开原卡、复制已保存的 **75 字符**草案。
 
-![搜索词指标、12 L 商品原文与已复制的标题草案](showcase/09-search-term-diagnosis.png)
+![搜索词指标、12 L 商品原文与已复制的标题草案](09-search-term-diagnosis.png)
 
 同一测试词在 8 L 商品资料下转为投放复核，样本不足时继续观察，混合广告组缺逐行归属时只展示组级指标。旧草案可以回查，商品资料或原标题变化后会要求重新诊断才能编辑或复制。图片来自本地开发版本的 Edge 固定回放。报表为官方字段夹具，真实导出待联调。
 
 ## 4. 三款商品的上新前巡检
 
-![逐款销量窗口和证据详情](showcase/06-inspection-evidence.png)
+![逐款销量窗口和证据详情](06-inspection-evidence.png)
 
 同一请求比较三款商品的两窗销量，再核对 Listing 与资料。交换两款商品的销量后，优先处理对象随证据变化。遇到事实缺项，报告缺少的属性。这个流程只读。截图来自固定回放，真实 GLM 两组对照各 8/8，实际都选择直查。
 
@@ -53,8 +53,8 @@ G4 用两个同主机执行进程、共享隔离 SQLite、固定模型和只读�
 
 同机双 Web 的账号速率验收将启动额度设为每账号每秒 1 次。独立复验的 12 个主窗各有 1 个请求获准、3 个请求限流。下一秒由另一副本接收时可成功。固定 Web 总资源和单消费者的本机混合负载中，1 个和 2 个 Web 都通过了每秒 20 个作业的试验档位。该档位在两组都全部完成，可持续上限需通过更高档位验证。
 
-[后台巡检执行入口](../backend/agent/background_inspection.py) · [检查点与终态事务](../backend/database/background_inspections.py) · [故障验收脚本](../scripts/storepilot_g4.py)
+[后台巡检执行入口](../../backend/agent/background_inspection.py) · [检查点与终态事务](../../backend/database/background_inspections.py) · [故障验收脚本](../../scripts/storepilot_g4.py)
 
-Linux amd64 的 [Compose 脚本](../deploy/storepilot-gateway/run-matrix.sh)提供 G0–G1 复跑入口。上述网关矩阵在 QEMU Alpine 中实测。G2–G4 的 [QEMU 脚本](../deploy/storepilot-gateway/run-g2-qemu.ps1)需要本地准备的 GuestAssets、Edge 与锁定依赖，G3 录屏另需 Playwright FFmpeg。测试库和日志由脚本在复跑时生成。
+Linux amd64 的 [Compose 脚本](../../deploy/storepilot-gateway/run-matrix.sh)提供 G0–G1 复跑入口。上述网关矩阵在 QEMU Alpine 中实测。G2–G4 的 [QEMU 脚本](../../deploy/storepilot-gateway/run-g2-qemu.ps1)需要本地准备的 GuestAssets、Edge 与锁定依赖，G3 录屏另需 Playwright FFmpeg。测试库和日志由脚本在复跑时生成。
 
-[本地启动和验收命令](../README.md#本地启动) · [实现架构](../ARCHITECTURE.md) · [异地试用部署说明](REMOTE_DEMO.md)
+[本地启动和验收命令](../../README.md#本地启动) · [实现架构](../architecture/README.md) · [异地试用部署说明](../deployment/remote-demo.md)

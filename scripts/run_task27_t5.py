@@ -20,13 +20,14 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
+from scripts.fixture_paths import AD_REVIEW
 from scripts.audit_task27_t3 import metric_matches, rule_matches
 from scripts.run_real_diagnosis import CheckFailed, Redactor, require
 from scripts.run_task27_t3 import Audit, USERNAME, bind, seed, summarize
 from scripts.task27_t3_fixture import ARTIFACT, OWNER, ROOT, digest, freeze, write
 from scripts.task27_t3a_fixture import BASE, MANIFEST, ORIGINAL_SUFFIX, VARIANT_SUFFIX, apply_variant
 
-FROZEN = ROOT / "docs/task27-t5/frozen.json"
+FROZEN = AD_REVIEW / "workgroup/frozen.json"
 LEDGER = ROOT / "logs/task27-t5/glm-sdk-ledger.sqlite3"
 DEEPSEEK_LEDGER = ROOT / "logs/task27-t3/sdk-ledger.sqlite3"
 MODEL = "glm-4.5-air"

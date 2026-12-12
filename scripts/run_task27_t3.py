@@ -27,7 +27,7 @@ from dotenv import dotenv_values
 
 from scripts.run_real_diagnosis import CheckFailed, Redactor, require
 from scripts.task27_t3_fixture import (
-    ALERT, ALERT_SQL, ARTIFACT, DOCS, OWNER, PLANS, PLAN_SQL, ROOT, digest, freeze, write,
+    ALERT, ALERT_SQL, ARTIFACT, CROSS_WINDOW, OWNER, PLANS, PLAN_SQL, ROOT, digest, freeze, write,
 )
 from scripts.task27_t3a_fixture import CASE_CAP, RUN_CAP, VARIANT, apply_variant
 
@@ -453,7 +453,7 @@ def run(args, output, frozen, selected, scratch, redactor, summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=lambda path: Path(path).resolve())
-    parser.add_argument("--frozen", type=Path, default=DOCS / "frozen.json")
+    parser.add_argument("--frozen", type=Path, default=CROSS_WINDOW / "frozen.json")
     parser.add_argument("--ledger", type=lambda path: Path(path).resolve(), default=OUTPUT / "sdk-ledger.sqlite3")
     parser.add_argument("--sdk-ceiling", type=int, default=SDK_CAP, help="cumulative ceiling, including prior runs in this ledger")
     parser.add_argument("--case", action="append")
