@@ -28,6 +28,29 @@ Full 需要先按[公开历史导入步骤](../../README.md#计划历史与可�
 
 每轮会在 `logs/acceptance/` 下生成独立目录。先读该轮的 `report.json`，再按失败分组查阅 `stdout.log` 和 `stderr.log`。门禁成功要求进程退出码为 0、报告中 `ok` 为真且没有漏跑或跳过。固定回放只能验证对应的本地流程。真实模型质量、远端写入和部署容量需要单独评测。
 
+## 按功能复跑
+
+在新 PowerShell 窗口进入仓库根目录。下面的命令使用本地模拟输出。订单事实测试会真正轮询一次消费者，所以要为这个测试进程提供激活标识。
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+$env:AD_OFFLINE_ACCEPTANCE = '1'
+$env:PYTHON_DOTENV_DISABLED = '1'
+$env:LLM_PROVIDER = 'mock'
+$env:STOREPILOT_INSPECTION_ACTIVATION_ID = [guid]::NewGuid().ToString("N")
+
+# 计划历史与归档、销量事实、请求账本、最终回复完整性
+& $python -B -X utf8 -m unittest -v tests.test_a2_plan_lifecycle tests.test_a2_order_facts tests.test_a2_order_request_ledger backend.agent.tests.test_reply_completion
+
+# 商品问答、资料归属、切版与撤权
+& $python -B -X utf8 -m unittest -v tests.test_product_evidence tests.test_task044_t2_r3_scope tests.test_task044_t2_r6_scope
+
+# Listing 证据、并发批准、回执失败回滚
+& $python -B -X utf8 -m unittest -v tests.test_listing_operations tests.test_listing_workgroup
+```
+
+若要增加 Olist 订单导入回归，先将固定 v2 的 `olist_orders_dataset.csv.zip` 和 `olist_order_items_dataset.csv.zip` 放入 `logs/ecommerce-olist-source/v2/`，保留原始压缩包。先与[导入器记录的 SHA-256](../../scripts/orders_import.py)比对，再执行 `& $python -B -X utf8 -m unittest -v tests.test_orders`。此组包含公开历史数据导入及 Amazon 接口回放，未连接真实店铺。
+
 ## 复跑输入放在哪里
 
 | 资料 | 用途 |

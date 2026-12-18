@@ -17,6 +17,20 @@ flowchart LR
 
 销量发布关联实际订单批次和原行，按店站 SKU 保存快照。巡检按覆盖、比较窗和当前资料判断可否生成待审。首次批准重新核对这些依赖，销量、资料或权限已经变化时，返回冲突或不可见状态。提交成功后可以用原动作 ID 读回唯一回执。复盘从执行回执出发，比较原基准窗与批准后七个完整日。[销量发布](../../backend/database/order_sales.py) · [后台订阅](../../backend/database/inspection_subscriptions.py) · [共用证据判断](../../backend/database/listing_evidence.py) · [审批事务](../../backend/database/listing_operations.py)
 
+## 任务、轮次与接管
+
+后台巡检和一次聊天中的临时派单有不同的生命周期。前者要在断线或换进程后保留进度，后者受本次请求的时间和工具额度约束。
+
+| 环节 | 判断依据 | 实现 |
+| --- | --- | --- |
+| 同步订单 | 请求键用于识别重传，上游修订用于判断订单是否改变，发布序号用于顺序消费。手工刷新可能读到相同的事实。 | [请求账本](../../backend/database/order_sync_ledger.py) · [销量发布](../../backend/database/order_sales.py) |
+| 受理巡检 | 当前业务库、激活标识、协议和所需能力必须匹配。消费者离线时保留旧任务，暂停受理新执行请求。 | [健康校验](../../backend/database/inspection_worker_health.py) · [订阅扫描](../../backend/database/inspection_subscriptions.py) |
+| 领取与恢复 | `task_id` 串起业务任务，`run_id` 标识一轮。接管原轮需取得任务锁并更新执行代次。重用检查点时要复核依据，旧代次不能提交新结果。 | [任务存储](../../backend/database/inspection_tasks.py) · [执行器](../../backend/agent/background_inspection.py) |
+| 判断结果 | 技术执行完成后仍可能缺报、需要复核或等待审批。显式复查带新请求键，网络重传沿用原键。 | [结果判定](../../backend/database/inspection_outcomes.py) · [复查关系](../../backend/database/inspection_rechecks.py) |
+| 人工批准 | 以动作 ID 定位原建议。确认时检查当前权限和实际采用的依据，写入商品与回执。事务失败时一起回滚。 | [动作与回执](../../backend/database/listing_operations.py) |
+
+任务锁和共享 SQLite 的恢复范围为同机进程。跨主机接管、外部平台写回和真实环境中的授权变更需要另行验证。
+
 ## 项目地图
 
 | 位置 | 职责与主要入口 |

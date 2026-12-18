@@ -4,6 +4,13 @@
 
 历史 CPU BGE 回放记录中，两套指定夹具分别为 54/54 与 48/48，最终轮 88 条引用通过独立 HTTP 回查。54 题夹具由 44 道可答题、8 道无答案题和 2 道拒绝题组成。该结果对应指定合成资料、问题和原文模板，覆盖召回、选引和权限回查。新资料的泛化和真实模型自由生成需要分别测量。
 
+## 规格复用与复核截断
+
+- `PRODUCT_SPEC_FACT_REUSE_ENABLED` 默认开启。已核验的规格事实可以参与后续问答。复验时要把同一部件的改写、同名不同部件、相反条件和失效版本分开，分别记录答案与原文链接。[规格核验](../../backend/rag/product_spec_fact_reuse.py)
+- `PRODUCT_REVIEW_LENGTH_RECOVERY_ENABLED` 默认关闭。开启后，符合长度截断条件且仍有时间预算时，复核可重新请求完整结果。截断的半份回执不能直接作为最终依据。复验时同时记录正确引用、错引、漏引、额外调用和耗时。[复核与重试](../../backend/rag/product_candidate_admission.py)
+
+上面的历史成绩不能用于推算这两个开关的增益。新对照需固定候选、模型和问题，再分别切换设置。
+
 ## 复跑资料
 
 - [资料清单](../../tests/fixtures/product_evidence/manifest.json)、[合成原文](../../tests/fixtures/product_evidence/sources/)、[冻结 54 题](../../tests/fixtures/product_evidence/frozen.jsonl)和[独立开发题](../../tests/fixtures/product_evidence/development.jsonl)。

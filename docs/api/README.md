@@ -55,6 +55,18 @@ Amazon 回执包括操作、结果、窗口、已读取页数、实际写入订�
 
 Amazon 只接收可确认的美国站卖家自发货订单。明确属于其他站点或 FBA 的记录会过滤。无法确认站点或履约方时返回 `amazon_invalid_marketplace` 或 `amazon_invalid_fulfillment`。目标订单缺少有效创建或更新时间时返回 `amazon_invalid_created_time` 或 `amazon_invalid_last_updated_time`。末页省略 `pagination`，携带 `pagination` 的响应必须提供有效 `nextToken`，否则返回 `amazon_invalid_pagination`。这些失败的 `pages` 含收到但校验失败的当前页，订单、行项和原同步时间保持上次提交的状态。可选发货截止缺失或为空时，`ship_by` 为 `null`。
 
+### 同步重试与销量状态
+
+向 `POST /api/orders/shops/amazon-us-fbm/{shop_id}/sync` 发送 `Idempotency-Key` 时，服务端按认证账号、来源、店铺、操作和请求键查账本。未带键的兼容请求没有这层去重保证。预检单独处理。
+
+| 操作 | 预期响应 |
+| --- | --- |
+| 原键重发相同同步窗口 | 有效租约内返回 `202`、`data.state=in_progress` 和 `Retry-After`。已完成时按现权读回原回执和状态码。 |
+| 原键改用其他窗口 | `409`。若要主动刷新，请换用新键。 |
+| 前次执行中断 | 过期后由服务端控制接管，旧代次不能提交。达到尝试上限时返回 `503` 和 `needs_review`，应先对账。 |
+
+同步请求、订单修订、销量发布分别计数。相同修订出现冲突时，受影响范围标为 `unresolved`。缺少覆盖为 `missing`，只有 `known` 可以解释为确定销量，包括销量为 0 的情况。按发布 `sequence` 推进游标，`source_revision` 记录发布依据的摘要。[订单入口](../../backend/routes/order_routes.py) · [请求账本](../../backend/database/order_sync_ledger.py)
+
 ## 工作群商品运营（本地 SQLite 测试）
 
 现有 `POST /api/chat/stream` 在工作群接受可选布尔字段 `listing_operations`，配合 `conversation_id` 与 `message` 使用。显式开启或服务端识别为商品运营请求时，在当前用户有权访问的测试店铺内解析商品，也可沿用会话已选 SKU。日期可显式给出连续总范围或两个等长比较窗。默认按北京时间截至昨天取 14 个自然日，两窗各 7 天。
@@ -88,6 +100,13 @@ Amazon 只接收可确认的美国站卖家自发货订单。明确属于其他�
 | `GET /{run_id}/events` | SSE 推送，使用 `Last-Event-ID` 或 `after` 续读，浏览器断线后消费者可以继续执行。 |
 
 报表覆盖不足时巡检可以保存说明。证据齐备且订阅允许生成提案时，产物仍等待人工批准。[封闭 Compose 配置](../deployment/README.md#封闭运行与启动额度)
+
+### 任务、复查与错误处理
+
+- 普通后台巡检必须带 `Idempotency-Key`。发布巡检主动复查时传 `recheck=true` 和新键。因响应丢失而重传时保留原键、发布 ID 和窗口。复查键为 1 至 128 个可打印 ASCII 字符，首尾不含空格。自动补报由消费者依照订阅和待补日期处理。
+- 后台模型未配置时，相关受理入口返回 `404`。消费者不匹配或心跳过期时，新任务返回 `503 inspection_worker_unavailable`。有效的同键重放仍可按当前权限读回原轮。`503 inspection_authority_unavailable` 表示当前授权无法核实。
+- 对有关联任务的巡检，`GET /api/chat/conversations/{conversation_id}/inspection-tasks/{task_id}` 读取任务及当前轮。用 `run_id` 查看指定轮次的事件。任务接口位于工作群下，与 `background-inspections` 同级。
+- 前端应分别读取技术状态与 `business_status`。例如 `completed` 配合 `needs_review / invalid_model_output` 表示流程已结束、模型结果待复核。`waiting_report` 等待补报，`pending_approval` 等待人工批准。`reason_code` 给出原因，`may_recheck` 表示当前是否可复查。[结果定义](../../backend/database/inspection_outcomes.py)
 
 ## 商品资料检索与原文
 
@@ -127,6 +146,14 @@ SQLite 商品目录支持按授权店铺、站点和 SKU 查询当前有效资�
 ### POST /api/plans/{plan_id}/toggle
 暂停或开启当前用户的广告计划（Bearer）。成功返回 `data.new_status`。他人计划和不存在的计划均返回 HTTP 404，`detail` 为「计划不存在」。
 
+### PATCH /api/plans/{plan_id}/archive
+
+请求体 `{"archived":true}` 将本地计划归档并暂停。传 `false` 取消归档，计划保持暂停。归档期间切换投放或显式启用返回 `409 plan_archived`。
+
+### PATCH /api/plans/{plan_id}/status
+
+请求体为 `{"status":"active"}` 或 `{"status":"paused"}`。客户端明确知道目标状态时使用此接口，避免重发 `toggle` 把状态切回去。
+
 ### POST /api/plans/{plan_id}/ctr-alert-check
 SQLite 投放计划页的「检查 CTR」调用此入口（Bearer）。请求只需路径里的本地计划 ID。服务端核验已提交会话和计划属主，再读取计划绑定的只读历史指标。
 
@@ -147,6 +174,8 @@ HTTP 200 返回 `{"code":200,"data":{…}}` 和 `Cache-Control: no-store`。
 
 ### DELETE /api/plans/{plan_id}
 删除当前用户的广告计划（Bearer）。他人计划和不存在的计划均返回 HTTP 404，`detail` 为「计划不存在」。
+
+已有指标绑定、诊断任务、暂停提案或关联告警、素材的计划返回 `409 plan_has_history`，可改用归档。无历史依赖的计划仍可按权限删除。[计划生命周期](../../backend/database/plan_lifecycle.py)
 
 切换与删除的 `plan_id` 须在 SQLite 有符号 64 位整数范围内，超出范围返回 HTTP 422。
 
@@ -176,6 +205,8 @@ HTTP 200 返回 `{"code":200,"data":{…}}` 和 `Cache-Control: no-store`。
 ## AI 对话
 
 ### POST /api/chat/stream
+
+流式片段仅供预览。客户端等到 `done` 再确认本轮成功。模型在调用工具后生成的最终汇总仍要通过[完整性检查](../../backend/agent/reply_completion.py)。即使已显示部分文字，截断、异常结束或空白输出也不能作为成功提交的依据。断流后按原工作群和运行标识核对已提交历史。
 
 AI 对话（Bearer）。请求 JSON 形如 `{ "message": "今天 ROAS 多少" }`。服务端从 token 识别用户，以 SSE 返回事件。普通对话可附 `chat_view_id`，接受长度为 1–64 的字符串。服务端将有效标识随本轮消息保存，供历史接口按页面去重。
 
