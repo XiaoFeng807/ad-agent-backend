@@ -22,18 +22,24 @@ def pause_enabled():
     return bool(database.sandbox_db_path())
 
 
+def _plan_state(conn, plan_id, user_id, *, lock_target=False):
+    archived_at = "NULL" if mysql_diagnosis.is_mysql(conn) else "p.archived_at"
+    return conn.execute(
+        f"""SELECT p.status, {archived_at} AS archived_at
+            FROM ad_plans p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=?"""
+        + (" FOR UPDATE OF p" if lock_target else ""),
+        (plan_id, user_id),
+    ).fetchone()
+
+
 def register_sandbox_target(user_id, plan_id):
     if not pause_enabled():
         raise ValueError("请先启用所选数据库的暂停沙箱")
     with closing(database.get_diagnosis_db()) as conn, conn:
         mysql = mysql_diagnosis.is_mysql(conn)
         conn.execute("BEGIN" if mysql else "BEGIN IMMEDIATE")
-        plan = conn.execute(
-            "SELECT p.status FROM ad_plans p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=?"
-            + (" FOR UPDATE OF p" if mysql else ""),
-            (plan_id, user_id),
-        ).fetchone()
-        if plan is None or plan["status"] != "active":
+        plan = _plan_state(conn, plan_id, user_id, lock_target=mysql)
+        if plan is None or plan["status"] != "active" or plan["archived_at"] is not None:
             raise ValueError("仅可登记同属主的 active 沙箱计划")
         target = conn.execute(
             "SELECT user_id FROM diagnosis_sandbox_targets WHERE plan_id=?" + (" FOR SHARE" if mysql else ""),
@@ -82,7 +88,7 @@ def _eligible_target(conn, user_id, plan_id):
            JOIN ad_plans p ON p.id=t.plan_id AND p.user_id=t.user_id
            JOIN users u ON u.id=t.user_id
            WHERE t.plan_id=? AND t.user_id=? AND p.status='active'"""
-        + (" FOR SHARE OF t" if mysql else ""),
+        + (" FOR SHARE OF t" if mysql else " AND p.archived_at IS NULL"),
         (plan_id, user_id),
     ).fetchone()
     return target
@@ -110,11 +116,7 @@ def _load_action(conn, action_id, user_id, *, lock_target=False):
 
 def _load_target_status(conn, action, user_id, *, lock_target=False):
     # Approval takes current locks in the same order as plan transfers and target registration.
-    plan = conn.execute(
-        "SELECT p.status FROM ad_plans p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=?"
-        + (" FOR UPDATE OF p" if lock_target else ""),
-        (action["plan_id"], user_id),
-    ).fetchone()
+    plan = _plan_state(conn, action["plan_id"], user_id, lock_target=lock_target)
     if plan is None:
         raise PauseRejected("pause_not_found")
     target = conn.execute(
@@ -124,7 +126,7 @@ def _load_target_status(conn, action, user_id, *, lock_target=False):
     ).fetchone()
     if target is None or target["registration_id"] != action["registration_id"]:
         raise PauseRejected("pause_not_found")
-    return {**action, "actual_status": plan["status"]}
+    return {**action, "actual_status": plan["status"], "archived_at": plan["archived_at"]}
 
 
 def _receipt(action):
@@ -153,6 +155,8 @@ def _confirm_action(conn, load_action, user_id, trace_id, *, approved_by_name=No
     action = load_action()
     if action["receipt_id"] is not None:
         return action
+    if action["archived_at"] is not None:
+        raise PauseRejected("plan_archived")
     if action["actual_status"] != action["expected_status"]:
         raise PauseRejected("pause_status_changed")
     updated = conn.execute(
@@ -186,6 +190,8 @@ def confirm_pause(action_id, token, validate_token, trace_id):
         raise PauseRejected("pause_not_found")
     with closing(database.get_diagnosis_db()) as conn, conn:
         mysql = mysql_diagnosis.is_mysql(conn)
+        if not mysql:
+            conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN" if mysql else "BEGIN IMMEDIATE")
         # Lock the current session before the MySQL snapshot so same-owner replays see the first receipt.
         user_id = _current_user(conn, token, validate_token, lock_session=mysql)
@@ -277,6 +283,8 @@ def group_pause_request(conversation_id, run_id, action_id, token, validate_toke
     if not group_pause_enabled():
         raise PauseRejected("pause_sandbox_disabled")
     with closing(database.get_db(read_only=not confirm)) as conn, conn:
+        if confirm:
+            conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE" if confirm else "BEGIN")
         user_id = _current_user(conn, token, validate_token)
         user = conn.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()

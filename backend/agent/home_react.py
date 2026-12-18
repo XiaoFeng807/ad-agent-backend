@@ -909,12 +909,20 @@ class HomeReAct:
             return ctr_facts(None, None, None, version, policy)
         return None
 
-    def finish(self, answer, request="", *, json_only=False):
+    def finish(self, answer, request="", *, json_only=False, reply_gate=None, attempt=None):
+        template = reply_gate.template if reply_gate else lambda text: text
         if isinstance(self.condition, MultiWindowReview):
-            return self.condition.finish(self._trace_id, json_only=json_only, evidence_sink=self._evidence_sink)
+            return template(self.condition.finish(self._trace_id, json_only=json_only, evidence_sink=self._evidence_sink))
         if self.condition:
-            return self.condition.finish(self._trace_id, json_only=json_only)
+            return template(self.condition.finish(self._trace_id, json_only=json_only))
         facts = self._ctr_facts(request, allow_partial=json_only)
+        if reply_gate:
+            if not facts:
+                # Check the draft before JSON projection can turn an empty response into a status.
+                reply_gate.model(attempt, answer)
+            elif not attempt.complete():
+                # A deterministic receipt does not need field hints from an unfinished draft.
+                answer = ""
         if json_only:
             model_fields, answer = model_json_object(answer)
             if facts:
@@ -922,6 +930,7 @@ class HomeReAct:
         elif facts:
             answer = ctr_markdown(facts)
         if facts:
+            template(answer)
             add_trace_step(self._trace_id, "receipt", "ctr_reply", role="orchestrator",
                            evidence={**facts, "format": "json" if json_only else "markdown"})
         evidence = []

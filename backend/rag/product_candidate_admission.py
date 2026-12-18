@@ -6,12 +6,13 @@ import json
 import re
 import unicodedata
 from decimal import Decimal
+from time import monotonic
 from typing import NamedTuple
 
 from openai import APIError
 
 from backend.agent.llm_provider import ProviderFactory, create_completion
-from backend.agent.request_budget import ContextBudgetExceeded
+from backend.agent.request_budget import ContextBudgetExceeded, ExecutionStopped
 from backend.config.config import settings
 from backend.database.listing_operations import ListingNotFound
 from backend.rag import product_evidence as rag
@@ -271,6 +272,60 @@ def _clauses(query):
     return clauses
 
 
+_INCLUDE = r"\b(?:including|counting|together with|inclusive of|plus)\b|计入|算入|包含|包括|连同|含有"
+_OMIT = (r"\b(?:excluding|except(?: for)?|without|minus|not (?:including|counting)|exclusive of)\b"
+         r"|不(?:计入?|算入?|包含|包括|含)|排除|剔除|除去")
+_START = r"\b(?:(?:start(?:s|ing)?|begin(?:s|ning)?|timed)\s+(?:at|from|when)|measured from)\b|(?:起点为|起算点为)"
+_MODIFIER = re.compile(rf"(?P<omit>{_OMIT})|(?P<include>{_INCLUDE})|(?P<start>{_START})", re.I)
+_SCOPE_NEGATION = re.compile(r"(?:\b(?:not|never)\s+|(?:并)?[不非未])$", re.I)
+_MEASURED_END = re.compile(
+    r"(?:\s+(?:(?:(?:is|are|was|were)\s+)?(?:measured|weighed|counted|taken)\s+)?"
+    r"(?:(?P<joint>together|jointly)|(?P<single>alone|separately|individually))"
+    r"|(?P<combined>合测|合计|一起(?:测量|称重))|(?P<separate>单测|(?:单独|分别)(?:测量|称重)))$", re.I,
+)
+_PHRASE_END = re.compile(r"[,，。；;.!?？\n\t]|\b(?:but|whereas|while)\b", re.I)
+_JOINED_NOUNS = re.compile(r"\s*(?:\band\b|&|\+|以及|和|与|及|、)\s*", re.I)
+
+
+def _dependent_end(text, previous):
+    """The end of a coordinated modifier may close the question, not start one."""
+    if _QUESTION.search(text):
+        return False
+    prefix = _MODIFIER.search(text.strip())
+    if prefix and (prefix.start() == 0 or _SCOPE_NEGATION.fullmatch(text.strip()[:prefix.start()])):
+        return True
+    return bool(_MODIFIER.search(previous) and not _property_kind(text)
+                and not re.search(r"[?？。!！;；\n]", previous)
+                and (_MEASURED_END.search(text.strip()) or _JOINED_NOUNS.search(previous)))
+
+
+_REQUEST_LEAD = re.compile(
+    r"^(?:(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+    r"(?:give|list|tell|show|provide|specify|state|confirm)\b|请(?:列出|给出|说明|确认|提供|告诉我))", re.I,
+)
+_DESCRIPTION = re.compile(
+    r"^(?:(?:if|for|when|while|with|without|after|before|by|using|on|at|from|as|under|per|in|to|only|"
+    r"including|according|given|based|during|i|we|this|these|those|both)\b|如果|假如|当|在|若|按|针对|根据|对于)"
+    r"|(?:时|之后|之前|条件下|情况下)$|\b(?:is|was|are|were|has|have|must|should)\b", re.I,
+)
+_REQUEST_VALUE = re.compile(
+    r"\b(?:id|identifier|number|code|name|depth|size|quantity|colour|color|distance|speed|rating|model|angle)\b"
+    r"|编号|型号|编码|件号|名称|深度|尺寸|数量|颜色|距离|速度|角度", re.I,
+)
+
+
+def _nominal_target(text):
+    """A request verb may govern several independent noun phrases."""
+    text = text.strip()
+    head = _REQUEST_LEAD.match(text)
+    if head:
+        text = text[head.end():].strip()
+    if not text or _DESCRIPTION.search(text) or _MEASURED_END.search(text):
+        return False
+    return bool(_property_kind(text) or _MEASURED_PROPERTY.search(text) or _REQUEST_VALUE.search(text)
+                or head and not re.match(r"^(?:all|both|each|either)\b", text, re.I))
+
+
 def _parts(raw, query, clauses):
     entries = raw.get("parts") if isinstance(raw, dict) else None
     if not isinstance(entries, list) or not 1 <= len(entries) <= _MAX_PARTS:
@@ -295,7 +350,9 @@ def _parts(raw, query, clauses):
             next_start = clauses[ids[offset]][0] if ids[offset] < len(clauses) else len(query)
             text = query[start:end]
             asks = bool(_QUESTION.search(text) or (not _TRAILING_SCOPE.match(text)
-                        and re.search(r"[?？]", query[end:next_start])))
+                        and not _dependent_end(text, query[first:start])
+                        and (re.search(r"[?？]", query[end:next_start])
+                             or status != "context" and _nominal_target(text))))
             if asked and asks:
                 groups.append((first, spans[offset - 1][1], True))
                 first = start
@@ -396,8 +453,81 @@ def _matching_facets(left, right):
     return all(left[key] == right[key] for key in left.keys() & right.keys())
 
 
+def _scope_units(text):
+    """Keep subjects of one measurement together. Two single readings are not a sum."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    for phrase in _PHRASE_END.split(text):
+        marks = list(_MODIFIER.finditer(phrase))
+        targets = []
+        subject = (phrase[:marks[0].start()] if marks else phrase).strip()
+        # A passive measurement names what was counted, even for a single
+        # constituent. It does not establish which other objects were excluded.
+        if _MEASURED_END.search(subject) and not re.search(r"\b(?:not|never)\b|[不未非]", subject):
+            targets.append(("include", subject))
+        for i, mark in enumerate(marks):
+            end = marks[i + 1].start() if i + 1 < len(marks) else len(phrase)
+            kind = mark.lastgroup
+            if _SCOPE_NEGATION.search(phrase[:mark.start()]):
+                kind = "ambiguous"
+            targets.append((kind, phrase[mark.end():end]))
+        for kind, value in targets:
+            predicate = _MEASURED_END.search(value.strip())
+            subject = _MEASURED_END.sub("", value.strip())
+            objects = [subject] if kind == "start" else _JOINED_NOUNS.split(subject)
+            names = tuple(re.sub(r"^(?:the|a|an|both)\s+", "", _normalize(obj)) for obj in objects if obj.strip())
+            if not names:
+                yield "ambiguous", (), False
+                continue
+            separate = predicate is not None and predicate.lastgroup in {"single", "separate"}
+            yield kind, names, separate
+
+
+def _scope_support(query, text):
+    if not _MODIFIER.search(query):
+        return True
+    asked, stated = list(_scope_units(query)), list(_scope_units(text))
+    if not asked or any(kind == "ambiguous" for kind, *_ in asked):
+        return False
+
+    def same_subject(item, name):
+        # A more precise noun phrase may repeat the assembly named in the question.
+        return item == name or (name.endswith(" " + item) and _names_topic(query, name[:-len(item)].strip()))
+
+    for kind, items, separate in asked:
+        if kind == "start":
+            if {names for op, names, _ in stated if op == kind} != {items}:
+                return False
+            continue
+        for item in items:
+            directions = {op for op, names, _ in stated if any(same_subject(item, name) for name in names)}
+            if directions != {kind}:
+                return False
+        if kind == "include" and len(items) > 1:
+            # Require one complete group, with no extra constituent and no
+            # conflicting measurement mode for this set of subjects.
+            modes = {split for op, names, split in stated
+                     if op == kind and len(names) == len(items)
+                     and all(sum(same_subject(item, n) for n in names) == 1 for item in items)
+                     and all(any(same_subject(item, n) for item in items) for n in names)}
+            if modes != {separate}:
+                return False
+    return True
+
+
+def _scope_matches_claim(claim, query):
+    if not _MODIFIER.search(query):
+        return True
+    source, excerpt = claim["source"], claim["excerpt"]
+    if source["location"].startswith("row:") and _row_claim(source, excerpt) is None:
+        return False
+    context = "\n".join([excerpt, *(c["quote"] for c in claim["requires"])])
+    return _scope_support(query, context)
+
+
 def _source_applies(citation, query):
     if not _matching_facets(_facets(citation["quote"]), _facets(query)):
+        return False
+    if not _scope_support(query, citation["quote"]) and not _CONDITION_LINK.search(citation["quote"]):
         return False
     if citation["location"].startswith("row:"):
         return _spec_conditions_match(citation, query)
@@ -1255,7 +1385,189 @@ def _supplement_terms(source, excerpt):
     return terms
 
 
-def _supports_supplement(claim, question, inherited):
+_IDENTIFIER_FIELD = re.compile(
+    r"\b(?:(?:serial|part|model|reference|catalog(?:ue)?)\s+)?(?:number|code|identifier|id)\b$"
+)
+_INCLUSION_QUESTION = re.compile(
+    r"(?:what|which) (.+?) (?:is|are) (?:included|contained|enclosed|packed) (?:in|with) (.+)"
+)
+_QUALIFIED = re.compile(
+    r"\b(?:not|none|no|without|never|if|unless|except|excluding|when|instead|only|but|otherwise|"
+    r"optional|optionally|may|might|could|sometimes|separately|subject to|depending on|rather than)\b", re.I,
+)
+
+
+def _sentences(original):
+    for line in original.splitlines():
+        for match in _REVIEW_SENTENCE.finditer(line.rstrip()):
+            yield match[0]
+
+
+def _single_statement(original, excerpt):
+    """A substring or a repeated sentence does not locate a particular assertion."""
+    start = original.find(excerpt)
+    if start < 0 or original.find(excerpt, start + 1) >= 0 or _FACT_UNAVAILABLE.search(excerpt):
+        return False
+    if excerpt not in _sentences(original):
+        return False
+    before = original[:start].rstrip()
+    after = original[start + len(excerpt):].lstrip()
+    prefix = before.splitlines()[-1] if before else ""
+    return not (prefix.endswith((":", "：")) or not prefix.endswith((".", "!", "?", "。")) and _QUALIFIED.search(prefix)
+                or re.match(r"(?:(?:applies|valid|available) )?(?:except|unless|only|provided|subject to|however|but)\b", after, re.I))
+
+
+def _argument(name):
+    return re.sub(r"^(?:the|a|an)\s+", "", name.strip())
+
+
+class _Relation(NamedTuple):
+    subject: str
+    verb: str
+    attribute: str
+    context: str
+
+
+def _relation(question):
+    """Keep an introductory context separate from the subject of a predicate."""
+    focus = _fold(question)
+    context = ""
+    if intro := re.fullmatch(r"for ([^,]+),\s*(.+)", focus):
+        context, focus = _argument(intro[1]), intro[2]
+    if item := _INCLUSION_QUESTION.fullmatch(focus):
+        return _Relation(_argument(item[2]), "include", _argument(item[1]), context)
+    if active := re.fullmatch(r"(?:what|which)(?: (.+?))? (?:does|do) (.+?) ([a-z]+)", focus):
+        return _Relation(_argument(active[2]), active[3], _argument(active[1] or ""), context)
+    if field := _IDENTIFIER_FIELD.search(focus):
+        subject = re.sub(r"^(?:what|which)(?: (?:is|are))? ", "", focus[:field.start()].strip())
+        if subject:
+            return _Relation(_argument(subject), "identify", field[0], context)
+    return None
+
+
+_ITEM_ROLE = re.compile(r"\b(?:items?|objects?|things?|contents?|accessor(?:y|ies)|inserts?|enclosures?|attachments?|extras?)$")
+# Generic document forms. Only the noun head can establish the purpose of a
+# physical medium. Naming a document as a modifier does not transfer its type.
+_INFORMATION_FORM = re.compile(
+    r"\b(?:document|book|booklet|manual|guide|leaflet|brochure|instruction|notice|report|"
+    r"form|letter|certificate|ticket|receipt|record|card|list|schedule|calendar|"
+    r"map|table|chart|diagram|illustration|drawing|plan|poster|label)s?$"
+)
+_EXPLICIT_PRINT = re.compile(r"(?<![\w-])(?:print(?:ed|out)|hard[ -]?cop(?:y|ies))(?![\w-])")
+_NOT_PRINTED = re.compile(r"\b(?:electronic|digital|online|blank|unprinted|virtual|printable|paperless|paper-free)\b")
+
+
+def _item_type(kind, value):
+    """Compare modifiers of the supplied object, not nearby objects or uses."""
+    noun = re.split(r" (?:of|with|for|from|inside|in|to|on|about) ", value, maxsplit=1)[0]
+    if not noun or _QUALIFIED.search(value):
+        return False
+    if not kind:
+        return True
+    attribute = _ITEM_ROLE.sub("", kind).strip()
+    if not attribute:
+        return False
+    if re.fullmatch(r"print(?:ed)?|hard[ -]?copy", attribute):
+        if _NOT_PRINTED.search(noun):
+            return False
+        if _EXPLICIT_PRINT.search(noun):
+            return noun != attribute
+        return bool(re.search(r"(?<![\w-])paper(?![\w-])", noun) and _INFORMATION_FORM.search(noun))
+    return bool(re.search(r"(?<![\w-])" + re.escape(attribute) + r"(?![\w-])", noun)
+                and (noun != attribute or kind == attribute))
+
+
+def _answers_relation(relation, statement):
+    subject, verb, field, context = relation
+    if _QUALIFIED.search(statement):
+        return False
+    if verb == "identify":
+        identity = re.fullmatch(r"(.+?)(?: is | equals |[:=]\s*)([\w.-]+)", statement)
+        if not identity or not re.search(r"\d", identity[2]):
+            return False
+        label, connector, scope = _argument(identity[1]).partition(" for ")
+        if connector and _argument(scope) != context:
+            return False
+        actual = _IDENTIFIER_FIELD.search(label)
+        if actual:
+            if actual[0] != field:
+                return False
+            label = label[:actual.start()].rstrip()
+        elif not re.search(r"[a-z]", identity[2]):
+            return False
+        return label == subject
+    if verb in {"include", "contain"}:
+        if passive := re.fullmatch(r"(.+?) (?:is|are) (?:included|contained|enclosed|packed) (?:in|with) (.+)", statement):
+            return _argument(passive[2]) == subject and _item_type(field, _argument(passive[1]))
+        verbs = ("include", "contain")
+    else:
+        verbs = (verb,)
+    # Require the requested subject in the grammatical subject position, and
+    # the same verb (base form or regular third-person singular).
+    head = re.escape(subject) + r" (?:also )?(?:" + "|".join(verbs) + r")(?:s|es)? (.+)"
+    active = re.fullmatch(head, _argument(statement))
+    return bool(active and _item_type(field, _argument(active[1])))
+
+
+_APPLICABILITY = re.compile(
+    r"\b(?:only|except(?:ion)?|limited to|unless|if|when|applies to|restricted to|"
+    r"require[sd]?|optional|subject to|no longer|discontinued|invalid|obsolete|not (?:apply|valid|"
+    r"included|supplied|available|compatible|applicable|provided)|sold separately)\b"
+)
+_REFERENT_END = re.compile(
+    r"\s+(?:is|are|was|were|appl(?:y|ies)|does|do|will|may|must|requires?|can|has|have)\b|[,;:]"
+)
+
+
+def _related_limit(relation, predicate, other, *, follows):
+    """A later statement may qualify just one object, even after an unrelated answer."""
+    if not _APPLICABILITY.search(other):
+        return False
+    if re.match(r"^(?:both|all|these|those|the above)\b", other):
+        return True
+    if follows and re.match(r"^(?:it|they|this|that)\s+(?:is|are|applies|requires|does)\b", other):
+        return True
+    head = _REFERENT_END.split(other, maxsplit=1)[0]
+    # Compare explicit noun heads, including an identifier value or its type.
+    words = re.findall(r"[\w-]+", head)
+    if not words:
+        return False
+    anchors = set(re.findall(r"[\w-]+", predicate))
+    if relation.verb == "identify":
+        anchors.update(relation.attribute.split())
+    return words[-1] in anchors or bool(relation.subject and _names_topic(head, relation.subject))
+
+
+def _local_support(claim, relation, proposed):
+    source, excerpt = claim["source"], claim["excerpt"]
+    if not any(old["source"] is source and excerpt in old["excerpt"]
+               and old["requires"] == claim["requires"] for old in proposed):
+        return False
+    if not _single_statement(source["quote"], excerpt):
+        return False
+
+    def predicates(sentence):
+        return re.split(r"\s+(?:and|&|while|whereas)\s+|;\s*", _fold(sentence))
+
+    answers = [part for part in predicates(excerpt) if _answers_relation(relation, part)]
+    if len(answers) != 1:
+        return False
+    previous = None
+    for statement in _sentences(source["quote"]):
+        for part in predicates(statement):
+            if statement == excerpt and part == answers[0]:
+                continue
+            if _answers_relation(relation, part) or _related_limit(
+                relation, answers[0], part, follows=previous == excerpt,
+            ):
+                return False
+        previous = statement
+    return True
+
+
+def _supports_supplement(claim, question, inherited, *, local_support=False):
+    if local_support:
+        return True
     source = claim["source"]
     terms = _supplement_terms(source, claim["excerpt"])
     kind = _property_kind(question)
@@ -1276,10 +1588,12 @@ def _supports_supplement(claim, question, inherited):
                     re.fullmatch(r"[\u3400-\u9fff]{2,}", operation) and operation[0] in focus)))
 
 
-def _binding_failure(claim, index, topics, owners, candidates, *, supplement=False):
+def _binding_failure(claim, index, topics, owners, candidates, *, supplement=False, proposed=()):
     source = claim["source"]
     terms = _claim_terms(source, claim["excerpt"])
     question, inherited, named = topics[index]
+    if not _scope_matches_claim(claim, question):
+        return "request_condition_mismatch"
     requested_kind = _property_kind(question)
     statements = set()
     if not source["location"].startswith(("row:", "faq:")):
@@ -1298,12 +1612,19 @@ def _binding_failure(claim, index, topics, owners, candidates, *, supplement=Fal
             return "request_dimension_mismatch"
     if not _measurement_applies(source, question, candidates):
         return "request_condition_mismatch"
+    other_requests = owners.get(id(source), set()) - {index}
+    local_support = False
+    if other_requests and index in owners[id(source)] and not source["location"].startswith("row:"):
+        if relation := _relation(question):
+            local_support = _local_support(claim, relation, proposed)
+            if not local_support:
+                return "shared_assertion_unproven"
     if not property_support and not _matching_terms(terms, question, inherited):
         # An excerpt from a shared region can support one request and still be wrong for another.
-        if any(_matching_terms(terms, text, inherited_terms)
-               for other, (text, inherited_terms, _) in topics.items() if other != index):
+        if not local_support and any(_matching_terms(terms, text, inherited_terms)
+                                     for other, (text, inherited_terms, _) in topics.items() if other != index):
             return "excerpt_answers_other_request"
-        if owners.get(id(source), set()) - {index}:
+        if other_requests and not local_support:
             return "source_proposed_for_other_request"
         if _quantities(source["quote"]) and _different_measurement(source, question):
             return "request_measurement_mismatch"
@@ -1324,7 +1645,7 @@ def _binding_failure(claim, index, topics, owners, candidates, *, supplement=Fal
                 _names_topic(term, explicit["object"] + explicit["property"]) for term in terms
             ):
                 return "request_property_mismatch"
-    if supplement and not _supports_supplement(claim, question, inherited):
+    if supplement and not _supports_supplement(claim, question, inherited, local_support=local_support):
         return "supplement_support_unproven"
     return None
 
@@ -1496,7 +1817,38 @@ def _unique_json_object(pairs):
     return result
 
 
-def _completion(provider, budget, step, prompt, payload, max_tokens, *, still_current, sources):
+class _ReviewLength(ValueError):
+    """A single text verification ended explicitly at the output bound."""
+
+
+_RECOVERY_TOKENS = 512
+
+
+def _review_time(budget, deadline, *, reserve=0):
+    execution = budget.execution if budget is not None else None
+    if execution is None:
+        raise ValueError("missing execution budget")
+    if code := execution.stop_code():
+        raise ExecutionStopped(code)
+    if reserve and (budget.output_limit < _RECOVERY_TOKENS or execution.remaining()["model"] < reserve):
+        raise ValueError("insufficient recovery budget")
+    left = min(deadline - monotonic(), execution.seconds_left())
+    if left <= 0:
+        raise ValueError("review window expired")
+    return left
+
+
+def _single_text(choices):
+    if not choices or len(choices) != 1:
+        return False
+    msg = getattr(choices[0], "message", None)
+    text = getattr(msg, "content", None)
+    return (isinstance(text, str) and bool(text.strip()) and not getattr(choices[0], "delta", None)
+            and not any(getattr(msg, key, None) for key in ("tool_calls", "function_call", "refusal")))
+
+
+def _completion(provider, budget, step, prompt, payload, max_tokens, *, still_current, sources,
+                recovery_deadline=None):
     def authorize_dispatch():
         if not still_current(sources):
             request_ids = [item["id"] for item in payload.get("requests", [])]
@@ -1505,17 +1857,38 @@ def _completion(provider, budget, step, prompt, payload, max_tokens, *, still_cu
                      chunk_ids=[source["chunk_id"] for source in sources])
             raise ListingNotFound
 
+    messages = [{"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+
+    def handoff(completions, request):
+        # The adapter already reserved this call and checked the original session.
+        if request["max_tokens"] != _RECOVERY_TOKENS or request["messages"] != messages:
+            raise ValueError("recovery payload changed")
+        authorize_dispatch()
+        request["timeout"] = min(request["timeout"], _review_time(budget, recovery_deadline, reserve=2))
+        return completions.create(**request)
+
+    recovering = recovery_deadline is not None
     response = create_completion(
         provider, budget, role="orchestrator", step=step, optional=True, sdk_max_retries=0,
-        authorize_dispatch=authorize_dispatch,
-        model=provider.model, messages=[{"role": "system", "content": prompt},
-                                       {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+        authorize_dispatch=authorize_dispatch, **({"handoff": handoff} if recovering else {}),
+        model=provider.model, messages=messages,
         response_format={"type": "json_object"}, temperature=0, timeout=15, max_tokens=max_tokens,
     )
-    choice = response.choices[0] if response.choices else None
+    if recovering:
+        budget.execution.require_session(budget.trace_id, "review_receipt")
+        authorize_dispatch()
+        _review_time(budget, recovery_deadline)
+    choices = getattr(response, "choices", None) if recovering else response.choices
+    choice = choices[0] if choices else None
+    if recovering and not _single_text(choices):
+        raise ValueError("invalid recovery response")
     content = choice.message.content if choice else None
     _observe("raw_response", stage=step, finish_reason=choice.finish_reason if choice else None,
              content=content if isinstance(content, str) else None)
+    if (step == _VERIFY_STEP and choice and choice.finish_reason == "length"
+            and not recovering and settings.PRODUCT_REVIEW_LENGTH_RECOVERY_ENABLED and _single_text(choices)):
+        raise _ReviewLength("incomplete decision")
     if choice is None or choice.finish_reason != "stop" or not isinstance(content, str):
         raise ValueError("incomplete decision")
     return json.loads(content, object_pairs_hook=_unique_json_object)
@@ -1527,6 +1900,14 @@ def _review_error(error):
     if isinstance(error, ContextBudgetExceeded):
         return "request_budget_exceeded"
     return str(error).replace(" ", "_") if isinstance(error, ValueError) else "provider_error"
+
+
+def _sentence_regions(text):
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        for match in _REVIEW_SENTENCE.finditer(line.rstrip()):
+            yield offset + match.start(), offset + match.end()
+        offset += len(line)
 
 
 def _review_spans(sources, bundled, source_ids):
@@ -1557,19 +1938,267 @@ def _review_spans(sources, bundled, source_ids):
                     proposed_spans[index].append(number)
     for sid, text in texts.items():
         # Keep complete regions selectable, including table rows and multiline clauses.
-        offset = 0
-        for line in text.splitlines(keepends=True):
-            for match in _REVIEW_SENTENCE.finditer(line.rstrip()):
-                add(sid, offset + match.start(), offset + match.end())
-            offset += len(line)
+        for start, end in _sentence_regions(text):
+            add(sid, start, end)
     return [[number, *region] for number, region in spans.items()], proposed_spans
 
 
-def _decode_review(raw, payload):
+def _complete_review_region(text, start, end):
+    """A matching substring can still have lost a qualifier or half a cell."""
+    # Use the same sentence offsets as the registry (a decimal point is not a boundary).
+    if any(lo < start < hi or lo < end < hi for lo, hi in _sentence_regions(text)):
+        return False
+    omitted = text[:start] + "\n" + text[end:]
+    return not any(rule.search(omitted) for rule in (_EXCLUSIVE, _REQUIRED_CONDITION, _EXCLUDED_CONDITION))
+
+
+def _ancillary_instruction(sentence, assertion):
+    """Prove a limited kind of continuation, without treating it as a new claim."""
+    text = _fold(sentence)
+    if re.search(r"\d", text) or _MANDATORY.search(text) or _FACT_UNAVAILABLE.search(text):
+        return False
+    # An explicit contrast about which subject a description refers to.
+    if match := re.fullmatch(
+        r"(?:it|this) (describes|concerns|covers) (?:the )?([a-z-]+)[;,] "
+        r"(?:it|this) does not ([a-z]+) (?:the )?([a-z-]+)", text,
+    ):
+        return (match[1] == match[3] + "s" and _mentions_condition(assertion, match[2])
+                and not _mentions_condition(assertion, match[4]))
+    # Accept only a separate handling step or a non-dependence statement.
+    # Arbitrary suffixes, even with no explicit negation, are not presumed harmless.
+    text = re.sub(r" if (?:needed|necessary) (?=after )", " ", text)
+    if _QUALIFIED.search(text) or _APPLICABILITY.search(text):
+        return False
+    return bool(re.fullmatch(
+        r"(?:adjust|move|align|release|remove|reset|check|clean|position) "
+        r"(?:the|this|that|a|an) [a-z-]+(?: [a-z-]+){0,3} (?:after|before) [a-z-]+(?: [a-z-]+){0,4}"
+        r"|(?:this|the) [a-z-]+ is independent of (?:the )?[a-z-]+(?: [a-z-]+){0,2}", text,
+    ))
+
+
+_PARALLEL_QUESTION = re.compile(
+    r"分别|各自|各是|各需|逐项|两者|比较|对比|\b(?:both|each|respectively|compar(?:e|ing)|versus|vs)\b", re.I,
+)
+_RESTRICTED_ASSERTION = re.compile(
+    r"\b(?:no|not|never|without|except(?:ion)?|exclud\w*|unless|instead|but|however|rather than|"
+    r"invalid|prohibited|forbidden|inapplicable|obsolete|superseded)\b|n['’]t\b|"
+    r"[;；]|[不未](?:能|得|许|可|应|宜|准|再|是|为|适|含|用|支持|包括|采用|使用|建议|推荐|允许|生效|提供)|"
+    r"禁止|禁用|严禁|勿|除外|例外|排除|然而|但是|改为|作废|无效", re.I,
+)
+
+
+def _scoped_instructions(statements, question):
+    """Parallel instructions need distinct, explicit operating scopes."""
+    if len(statements) < 2 or not _PARALLEL_QUESTION.search(question):
+        return False
+    scopes = set()
+    for sentence in statements:
+        text = _fold(sentence)
+        if _ADVISORY.search(text) or _MANDATORY.search(text):
+            return False
+        scope = re.match(r"^(?:on|in|for|under|during) ([^,]+), ", text)
+        limit = re.search(r"\bonly (?:to|on|in|under|with) (.+)$", text)
+        if not scope and not limit:
+            return False
+        name = _argument((scope or limit)[1])
+        if (not name or name in scopes or _QUALIFIED.search(name)
+                or re.match(r"(?:this|that|these|those|it|them|all|both)\b", name)):
+            return False
+        scopes.add(name)
+    return len(scopes) > 1
+
+
+def _self_contained_statements(sentences, question):
+    """An extra assertion needs its own support, regardless of order or vocabulary."""
+    if _scoped_instructions(sentences, question):
+        return True
+    primary = None
+    for sentence in sentences:
+        text = _fold(sentence)
+        if primary is None and re.fullmatch(r"(?:[a-z-]+ ){0,2}(?:notes|instructions|overview|reference)", text):
+            continue
+        if primary and _ancillary_instruction(sentence, primary):
+            continue
+        if _RESTRICTED_ASSERTION.search(text):
+            return False
+        # Unquantified, positive procedural steps may precede a measurement.
+        if (not re.search(r"[\d不未无非禁勿改免仅只除]", text)
+                and re.fullmatch(r"(?:首先?|然后|最后|[\u3400-\u9fff]+(?:时应|后再))[\u3400-\u9fff]+", text)):
+            continue
+        if primary is not None:
+            # A factual elaboration must name an existing subject and cannot
+            # supply an alternative value, obligation or polarity.
+            follow = re.fullmatch(r"(?:the )?([a-z-]+) ([a-z-]+) (?:the )?[a-z-]+ when [a-z -]+", text)
+            if (not follow or not _mentions_condition(primary, follow[1])
+                    or _QUALIFIED.search(text.replace(" when ", " ")) or _MANDATORY.search(text)
+                    or _ADVISORY.search(text) or follow[2] in {"is", "are", "was", "were"}):
+                return False
+            continue
+        primary = text
+    return True
+
+
+_SCOPE_LABEL = re.compile(
+    r"(?:(?:仅|只)?(?:适用于|适合|用于|适用范围[为:])|(?:该|此)[\u3400-\u9fff]{1,8}?(?:描述|指|表示)|"
+    r"(?:(?:this|the) (?:measurement|value|dimension|specification) (?:is )?)?"
+    r"(?:only )?(?:applicable to|suitable for|applies to|valid for|intended for) (?:the )?)(.+)",
+)
+_SINGLE_VALUE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:\s*(?:to|至|[-–—~])\s*[-+]?\d+(?:\.\d+)?)?")
+
+
+def _recovery_row_supported(claim, question):
+    """Validate condition and note cells independently of the attribute match."""
+    cells = [_fold(field) for field in claim["source"]["quote"].split("\t")]
+    if len(cells) not in (3, 5) or not all(cells):
+        return False
+    attribute, value, *rest = cells
+    if len(cells) == 5:
+        unit, mode, note = rest
+        if not re.fullmatch(r"[\w°%µ²³./-]+", unit):
+            return False
+        if unit in _UNITS and not _SINGLE_VALUE.fullmatch(value):
+            return False
+        value = value + " " + unit
+    else:
+        mode, note = rest[0], ""
+    quantity = _QUANTITY.fullmatch(value) or _RANGE.fullmatch(value)
+    if _QUANTITY.search(value) and not quantity:
+        return False
+    # Links are checked separately by the exact dependency-set comparison.
+    mode, note = (_CONDITION_LINK.sub("", field).strip(_SEPARATORS) for field in (mode, note))
+    for field in (attribute, value, mode, note):
+        if _FACT_UNAVAILABLE.search(field) or _HISTORICAL.search(field):
+            return False
+        if _RESTRICTED_ASSERTION.search(field):
+            return False
+
+    def applies(label):
+        target = re.sub(r"^(?:全部|所有|all )", "", label.strip())
+        return bool(target and (_mentions_condition(attribute, target)
+                                or _mentions_condition(_fold(question), target)))
+
+    if scope := _SCOPE_LABEL.fullmatch(mode):
+        if not applies(scope[1]):
+            return False
+    elif mode and mode != attribute:
+        # A condition may set a measurement frame, not replace the measured value or object.
+        if (_quantities(mode) or _STATEMENT_BREAK.search(mode) or re.search(
+                r"仅|只|代表|描述|改[为成]|[已将]|另行|替代|待[定核确]|\b(?:supersedes?|replaces?|revised|instead)\b", mode)):
+            return False
+    if not note or note in {attribute, mode, value}:
+        return True
+    if scope := _SCOPE_LABEL.fullmatch(note):
+        return applies(scope[1])
+    if measured := re.fullmatch(r"(?:在|按)(.+?)(?:时|下)?(?:测量|测得|测定)|measured (?:at |in )?(.+)", note):
+        return _mode(measured[1] or measured[2]) == _mode(mode)
+    # A free-form note cannot override the structured cell. Only accept a
+    # restatement if its property, dimension and converted value agree.
+    if quantity and (echo := re.fullmatch(re.escape(attribute) + r"(?:为|是|[:=]| is )\s*(.+)", note)):
+        if _QUANTITY.fullmatch(echo[1]) or _RANGE.fullmatch(echo[1]):
+            return bool(_row_values(value)) and _row_values(value) == _row_values(echo[1])
+    return False
+
+
+_PREPARATION = re.compile(
+    r"(?:(?:do not )?(?:release|unlock|remove|open|loosen)|lock|level|align|zero|close|tighten|"
+    r"keep|hold|read|check|reset|position|place|set|secure) "
+    r"(?:the |a |both |all |each )?[a-z-]+(?: [a-z-]+){0,12}"
+    r"|(?:(?:测量|定位|操作|读数)[前后时](?:请|应)?|先|然后|最后|请|不得|禁止)?"
+    r"(?:松开|锁紧|固定|对准|保持|核验|校准|复位|放置|移走|调平|调整|检查)[\u3400-\u9fff]{1,30}",
+)
+
+
+def _recovery_instructions(claim):
+    """A link proves identity, not agreement. Prove each direct prerequisite separately."""
+    if not claim["requires"]:
+        return True
+    source = claim["source"]
+    measurement = _measurement(source)
+    topic = measurement.topic if measurement else ""
+    if source["location"].startswith("row:"):
+        topic = _topic(source["quote"].split("\t")[0])
+    for required in claim["requires"]:
+        text = required["quote"]
+        if text.startswith("#"):
+            heading, _, text = text.partition("\n")
+            if (_RESTRICTED_ASSERTION.search(heading) or _HISTORICAL.search(heading)
+                    or _FACT_UNAVAILABLE.search(heading) or _quantities(heading)):
+                return False
+        if not text.strip():
+            return False
+        for lo, hi in _sentence_regions(text):
+            step = _fold(text[lo:hi])
+            if _FACT_UNAVAILABLE.search(step) or _HISTORICAL.search(step):
+                return False
+            if scope := _SCOPE_LABEL.fullmatch(step):
+                if _RESTRICTED_ASSERTION.search(step) or not _mentions_condition(topic, scope[1]):
+                    return False
+                continue
+            if measure := re.fullmatch(r"measure (?:the )?(.+?)(?: (?:with|after|before) [a-z -]+)?", step):
+                if _RESTRICTED_ASSERTION.search(step) or not _mentions_condition(topic, measure[1]):
+                    return False
+                continue
+            # A second numerical statement must name the same property and
+            # have the same dimension and value, even if units differ.
+            if _quantities(step):
+                echo = re.fullmatch(r"(.+?)(?:为|是|[:=]| is )\s*(.+)", step)
+                if (not measurement or not echo or _topic(echo[1]) != topic
+                        or not _QUANTITY.fullmatch(echo[2]) or _row_values(echo[2]) != (measurement.quantity,)):
+                    return False
+                continue
+            # A procedural prohibition (e.g. do not release a latch) is a
+            # prerequisite. A negation of the claim is not.
+            action = step.removeprefix("do not ").removeprefix("不得")
+            if (not _PREPARATION.fullmatch(step) or _RESTRICTED_ASSERTION.search(action)
+                    or _ADVISORY.search(action) or re.search(
+                        r"作废|撤销|停用|改为|改用|无效|不适用|替代|废止|重新指定|"
+                        r"\b(?:withdrawn|disregard|replaced|revoked|archived|cancelled|overridden|instead)\b", action)):
+                return False
+    return True
+
+
+def _recovery_context_supported(claim, question, proposed):
+    source, excerpt = claim["source"], claim["excerpt"]
+    if not _recovery_instructions(claim):
+        return False
+    if source["location"].startswith("row:"):
+        return _recovery_row_supported(claim, question)
+    text = source["quote"]
+    start = text.find(excerpt)
+    if start < 0 or text.find(excerpt, start + 1) >= 0:
+        return False
+    # The heading is metadata, never support for a missing condition.
+    body = []
+    for lo, hi in _sentence_regions(text):
+        sentence = text[lo:hi]
+        if not lo and sentence.startswith("#"):
+            if (_RESTRICTED_ASSERTION.search(sentence) or _QUALIFIED.search(sentence)
+                    or _MANDATORY.search(sentence) or _quantities(sentence)):
+                return False
+            continue
+        if (claim["requires"] and _CONDITION_LINK.fullmatch(sentence.strip(_SEPARATORS))
+                and not _RESTRICTED_ASSERTION.search(sentence)):
+            continue
+        body.append((lo, hi, sentence))
+    selected = [s for lo, hi, s in body if start <= lo and hi <= start + len(excerpt)]
+    if not selected:
+        return False
+    if len(selected) < len(body):
+        relation = _relation(question)
+        if relation and _local_support(claim, relation, proposed) and not any(
+                _MANDATORY.search(s) or _APPLICABILITY.search(_fold(s)) for _, _, s in body):
+            return True
+        for lo, hi, sentence in body:
+            if lo < start or (hi > start + len(excerpt) and not _ancillary_instruction(sentence, _fold(excerpt))):
+                return False
+    return _self_contained_statements(selected, question)
+
+
+def _decode_review(raw, payload, *, recovery_sources=None):
     if not isinstance(raw, dict) or not raw:
         raise ValueError("invalid verification decisions")
     # Archived model responses use the original quoted format.
-    if raw.keys() <= {"verified", "resolved"}:
+    if recovery_sources is None and raw.keys() <= {"verified", "resolved"}:
         verified, resolved = raw.get("verified", []), raw.get("resolved", [])
         if not isinstance(verified, list) or not isinstance(resolved, list):
             raise ValueError("invalid verification decisions")
@@ -1582,7 +2211,10 @@ def _decode_review(raw, payload):
     spans = {number: (sid, start, end) for number, sid, start, end in payload["spans"]}
     resolved, seen = {}, set()
 
-    def expand(span, available):
+    if recovery_sources is not None:
+        proposals = {r["id"]: [spans[n] for n in r["proposed_spans"]] for r in payload["requests"]}
+
+    def expand(span, index, *, linked=False):
         # Accept an echoed registry entry only when all four integers match an offered span.
         if isinstance(span, list) and len(span) == 4 and all(type(value) is int for value in span):
             number, *region = span
@@ -1592,8 +2224,16 @@ def _decode_review(raw, payload):
         if type(span) is not int or span not in spans:
             raise ValueError("unknown review span")
         sid, start, end = spans[span]
-        if sid not in available:
+        if sid not in eligible[index]:
             raise ValueError("review span outside request candidates")
+        if recovery_sources is not None and (start, end) != (0, len(texts[sid])):
+            # A condition, a table row or a newly introduced source has no safe partial form.
+            if linked or recovery_sources[sid]["location"].startswith("row:"):
+                raise ValueError("incomplete recovery source")
+            if not any(sid == source and start <= lo and hi <= end for source, lo, hi in proposals[index]):
+                raise ValueError("incomplete recovery proposal")
+            if not _complete_review_region(texts[sid], start, end):
+                raise ValueError("incomplete recovery statement")
         return {"id": sid, "quote": texts[sid][start:end]}
 
     for item in raw["decisions"]:
@@ -1619,8 +2259,8 @@ def _decode_review(raw, payload):
                 if (not isinstance(claim, dict) or set(claim) != {"span", "requires"}
                         or not isinstance(claim["requires"], list)):
                     raise ValueError("invalid claim shape")
-                expanded.append({**expand(claim["span"], eligible[index]),
-                                 "requires": [expand(span, eligible[index]) for span in claim["requires"]]})
+                expanded.append({**expand(claim["span"], index),
+                                 "requires": [expand(span, index, linked=True) for span in claim["requires"]]})
         except ValueError as error:
             _observe("detail_checked", request_id=index, reason=_review_error(error), accepted=False)
             continue
@@ -1634,9 +2274,21 @@ def _review(provider, budget, payload, pending, *, still_current):
                           still_current=still_current, sources=sources)
         return _decode_review(raw, wire)
 
-    verified, resolved, retry = verify(payload, list(pending.values()))
+    enabled = settings.PRODUCT_REVIEW_LENGTH_RECOVERY_ENABLED
+    deadline = monotonic() + 15 if enabled else None
+    try:
+        verified, resolved, retry = verify(payload, list(pending.values()))
+    except _ReviewLength:
+        if not enabled:
+            raise
+        # A complete replacement and a normal missing-ID correction are mutually exclusive.
+        _review_time(budget, deadline, reserve=3)
+        raw = _completion(provider, budget, _VERIFY_STEP, _VERIFY_PROMPT, payload, _RECOVERY_TOKENS,
+                          still_current=still_current, sources=list(pending.values()), recovery_deadline=deadline)
+        _, resolved, _ = _decode_review(raw, payload, recovery_sources=pending)
+        return [], resolved, True
     if not retry:
-        return verified, resolved
+        return verified, resolved, False
     requests = [request for request in payload["requests"] if request["id"] in retry]
     ids = set().union(*(request["candidates"] for request in requests))
     correction = {**payload, "requests": requests,
@@ -1654,7 +2306,24 @@ def _review(provider, budget, payload, pending, *, still_current):
         verified += [index for index in more_verified if type(index) is int and index in retry]
         resolved += [item for item in more_resolved if isinstance(item, dict) and type(item.get("id")) is int
                      and item["id"] in retry]
-    return verified, resolved
+    return verified, resolved, False
+
+
+def _unproven_recovery_subject(claim, question):
+    source = claim["source"]
+    if not source["location"].startswith("row:"):
+        return False
+    attribute, _ = _spec_attribute_and_conditions(source["quote"])
+    kind = _property_kind(attribute)
+    if not kind or kind is not _property_kind(question):
+        return False
+    asked = _property_context(question, kind)
+    supplied = _property_context(attribute, kind)
+    # A shared property or value cannot identify a measured part. Do not infer
+    # cross-language equivalence here; that still needs the existing binding checks.
+    def scripts(terms):
+        return {pattern for pattern in (r"[\u3400-\u9fff]", r"[a-z]") if re.search(pattern, " ".join(terms))}
+    return bool(scripts(asked) & scripts(supplied)) and not _same_context(asked, supplied)
 
 
 def _confirm(provider, budget, query, parts, proposals, sources, *, still_current):
@@ -1710,7 +2379,7 @@ def _confirm(provider, budget, query, parts, proposals, sources, *, still_curren
     try:
         spans, proposed_spans = _review_spans(payload_sources, bundled, source_ids)
         wire_requests = [{**request, "proposed_spans": proposed_spans[request["id"]]} for request in requests]
-        verified, resolved = _review(provider, budget, {"question": query, "requests": wire_requests,
+        verified, resolved, recovered = _review(provider, budget, {"question": query, "requests": wire_requests,
                                      "sources": payload_sources, "spans": spans},
                                      pending, still_current=still_current)
     except (APIError, ContextBudgetExceeded, ValueError) as error:
@@ -1729,7 +2398,7 @@ def _confirm(provider, budget, query, parts, proposals, sources, *, still_curren
     for index in seen:
         claims = bundled[index]
         rejected = [(source_ids[id(claim["source"])], reason) for claim in claims
-                    if (reason := _binding_failure(claim, index, topics, owners, eligible[index]))]
+                    if (reason := _binding_failure(claim, index, topics, owners, eligible[index], proposed=claims))]
         if claims and not rejected:
             decisions[index] = ("verified", claims)
         _observe("shorthand_checked", request_id=index, accepted=index in decisions,
@@ -1766,7 +2435,7 @@ def _confirm(provider, budget, query, parts, proposals, sources, *, still_curren
                     claim["source"] is old["source"] and old["excerpt"] in claim["excerpt"] for old in verified_claims
                 ) and _row_claim(claim["source"], claim["excerpt"]) is not None
                 error = _binding_failure(claim, index, topics, owners, eligible[index],
-                                         supplement=supplement and not expanded_row)
+                                         supplement=supplement and not expanded_row, proposed=bundled[index])
                 if _needs_bilingual_binding(claim, question, error):
                     to_bind.append(claim)
                     error = None
@@ -1797,9 +2466,12 @@ def _confirm(provider, budget, query, parts, proposals, sources, *, still_curren
                      retained_shorthand=not accepted and index in decisions)
             if accepted:
                 decisions[index] = pending_details[index]
+    reviewed_only = decisions.copy() if recovered else None
     for index, claims in bundled.items():
         if index not in seen and index not in resolved_ids:
             _observe("model_did_not_confirm", request_id=index)
+        if recovered and index not in decisions:
+            continue
         if index in repeated or (index in resolved_ids and index not in decisions):
             continue
         focus, inherited, _ = topics[index]
@@ -1830,6 +2502,25 @@ def _confirm(provider, budget, query, parts, proposals, sources, *, still_curren
         decisions.pop(index, None)
         _observe("decision_rejected", request_id=index, reason="duplicate_review_decision")
     for index, (status, claims) in tuple(decisions.items()):
+        if recovered:
+            # Local resolution can narrow a recovery, but cannot supply missing evidence
+            # or turn an unconfirmed disagreement into a delivered answer.
+            if (status, claims) != reviewed_only.get(index):
+                del decisions[index]
+                _observe("decision_rejected", request_id=index, reason="unconfirmed_recovery_resolution")
+                continue
+            if any(_unproven_recovery_subject(claim, topics[index][0]) for claim in claims):
+                del decisions[index]
+                _observe("decision_rejected", request_id=index, reason="unproven_recovery_subject")
+                continue
+            if any(not _recovery_context_supported(claim, topics[index][0], bundled[index]) for claim in claims):
+                del decisions[index]
+                _observe("decision_rejected", request_id=index, reason="unproven_recovery_context")
+                continue
+        if any(not _scope_matches_claim(claim, topics[index][0]) for claim in claims):
+            del decisions[index]
+            _observe("decision_rejected", request_id=index, reason="request_condition_mismatch")
+            continue
         if status != "conflict" and any(_known_competitor(claim["source"], eligible[index]) for claim in claims):
             del decisions[index]
             _observe("decision_rejected", request_id=index, reason="known_competing_source")
@@ -1866,7 +2557,7 @@ def _decision(result, parts, proposals, decisions):
         for claim in claims:
             source, excerpt = claim["source"], claim["excerpt"]
             subjects, _ = _binding_subjects(source, excerpt, text)
-            if subjects:
+            if subjects or (len(parts) > 1 and _relation(text) and _single_statement(source["quote"], excerpt)):
                 highlights[index, source["document_id"], source["location"]] = excerpt
         for citation in citations:
             adopted.setdefault((citation["document_id"], citation["location"]), citation)

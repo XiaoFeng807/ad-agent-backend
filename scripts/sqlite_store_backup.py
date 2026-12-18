@@ -13,6 +13,7 @@ from time import perf_counter
 
 
 BUSINESS = "business.sqlite3"
+LEGACY_BUSINESS = "ad_agent.db"
 METRICS = "metrics.sqlite3"
 START_RATE = BUSINESS + ".start-rate.sqlite3"
 DATABASES = (BUSINESS, METRICS, START_RATE)
@@ -63,11 +64,14 @@ def sqlite_inventory(path):
                 "schema_sha256": sha256(dumps(schema).encode()).hexdigest()}
 
 
-def files(root, *, source=False):
-    if not (root / BUSINESS).is_file():
-        raise ValueError(f"Missing {BUSINESS}")
-    allowed = {*DATABASES, *DIRECTORIES}
+def files(root, *, source=False, legacy=False):
+    business = LEGACY_BUSINESS if legacy else BUSINESS
+    if not (root / business).is_file():
+        raise ValueError(f"Missing {business}")
+    allowed = {name.replace(BUSINESS, business, 1) for name in (*DATABASES, *DIRECTORIES)}
     ignored = SIDECARS | {BUSINESS + ".executor-locks"} if source else {MANIFEST}
+    if legacy:
+        ignored = {name.replace(BUSINESS, business, 1) for name in ignored}
     found = {}
 
     def visit(path):
@@ -87,7 +91,7 @@ def files(root, *, source=False):
             continue
         if item.name not in allowed:
             raise ValueError(f"Unexpected entry: {item.name}")
-        if item.name in DIRECTORIES and not item.is_dir():
+        if item.name.replace(business, BUSINESS, 1) in DIRECTORIES and not item.is_dir():
             raise ValueError(f"Expected a directory: {item.name}")
         visit(item)
     return found
@@ -124,29 +128,56 @@ def verify(bundle):
     return manifest
 
 
-def backup(source, destination):
+def _backup(source, destination, *, legacy=False):
     started = perf_counter()
     if destination.is_relative_to(source):
         raise ValueError("Use a destination outside the source directory")
     cutoff = datetime.now(timezone.utc).isoformat()
-    before = files(source, source=True)
-    before_sql = {name: sqlite_inventory(source / name) for name in DATABASES if name in before}
-    snapshot_dbs = [name for name in (BUSINESS, START_RATE) if name in before]
+    before = files(source, source=True, legacy=legacy)
+    names = {name: name.replace(LEGACY_BUSINESS, BUSINESS, 1) if legacy else name for name in before}
+    before_sql = {target: sqlite_inventory(source / name) for name, target in names.items() if target in DATABASES}
+    if legacy:
+        if not {"users", "sessions", "ad_plans"} <= before_sql[BUSINESS]["tables"].keys():
+            raise ValueError("Legacy source is not a StorePilot business database")
+        source_info, file_info = source.stat(), (source / LEGACY_BUSINESS).stat()
+        migration = {"source_directory": [source_info.st_dev, source_info.st_ino],
+                     "source_file": [file_info.st_dev, file_info.st_ino]}
+        if destination.exists():
+            previous = verify(destination)
+            if (previous.get("legacy_migration") != migration or previous["source_files"] != before
+                    or previous["sql"] != before_sql):
+                raise FileExistsError("Migration destination belongs to a different source or cutoff")
+            return previous
+    snapshots = {name: target for name, target in names.items() if target in {BUSINESS, START_RATE}}
     with staged(destination) as staging:
-        copy_files(source, staging, before.keys() - set(snapshot_dbs))
-        for name in snapshot_dbs:
-            with closing(read_sqlite(source / name)) as reader, closing(sqlite3.connect(staging / name)) as writer:
+        for name in before.keys() - snapshots.keys():
+            target = staging / names[name]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, target)
+        for name, target in snapshots.items():
+            with closing(read_sqlite(source / name)) as reader, closing(sqlite3.connect(staging / target)) as writer:
                 reader.backup(writer)
                 if writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                     raise ValueError(f"Could not produce a standalone snapshot of {name}")
-        if files(source, source=True) != before or any(
-                sqlite_inventory(source / name) != before_sql[name] for name in snapshot_dbs):
+        if files(source, source=True, legacy=legacy) != before or any(
+                sqlite_inventory(source / name) != before_sql[target] for name, target in snapshots.items()):
             raise ValueError("Source changed during backup")
         manifest = {"format": 1, "quiesced_at_utc": cutoff, "source_files": before, "files": files(staging),
                     "sql": before_sql, "backup_seconds": round(perf_counter() - started, 3)}
+        if legacy:
+            manifest["legacy_migration"] = migration
         write_json(staging / MANIFEST, manifest)
         verify(staging)
     return manifest
+
+
+def backup(source, destination):
+    return _backup(source, destination)
+
+
+def migrate_legacy(source, destination):
+    """Capture a stopped legacy store as a verified, canonical backup bundle."""
+    return _backup(source, destination, legacy=True)
 
 
 def restore(bundle, destination):
@@ -167,14 +198,14 @@ def restore(bundle, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("backup", "restore", "verify"):
+    for command in ("backup", "migrate-legacy", "restore", "verify"):
         args = commands.add_parser(command)
         args.add_argument("source", type=Path)
         if command != "verify":
             args.add_argument("destination", type=Path)
     args = parser.parse_args()
     source = args.source.resolve(strict=True)
-    operation = {"backup": backup, "restore": restore, "verify": verify}[args.command]
+    operation = {"backup": backup, "migrate-legacy": migrate_legacy, "restore": restore, "verify": verify}[args.command]
     parameters = (source,) if args.command == "verify" else (source, args.destination.resolve())
     print(dumps(operation(*parameters)))
 

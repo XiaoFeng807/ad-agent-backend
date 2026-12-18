@@ -1,4 +1,5 @@
 from backend.agent.llm_provider import ProviderFactory, create_completion
+from backend.agent.reply_completion import ReplyAttempt
 from backend.agent.request_budget import ContextBudgetExceeded, ExecutionStopped, tool_call_fields
 from backend.agent.home_react import scoped_read
 import time  # 导入OpenAI库（DeepSeek兼容这个格式）
@@ -265,45 +266,41 @@ class Agent:
                             "content": json.dumps(result, ensure_ascii=False)
                         })
 
-                # 第二轮：流式输出
+            # Both streams have their own finish evidence, independent of stream_prepare.
+            reply_gate = kwargs.get("reply_gate")
+            attempt = ReplyAttempt() if reply_gate else None
+            try:
+                stream = complete(
+                    step="stream_reply", messages=payload, stream=True, reply_attempt=attempt,
+                    **({"temperature": 0} if msg.tool_calls else {}),
+                )
+                _reply_len = 0
                 try:
-                    stream = complete(
-                        step="stream_reply", messages=payload, stream=True, temperature=0,
-                    )
-                    _reply_len = 0
-                    for chunk in stream:
-                        if execution is not None and (code := execution.stop_code()):
-                            raise ExecutionStopped(code)
-                        if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                            _reply_len += len(chunk.choices[0].delta.content)
-                            yield chunk.choices[0].delta.content
-                    add_trace_step(_trace_id, "observe", "流式回复完成", f"长度:{_reply_len}", 0)
-                except (ContextBudgetExceeded, ExecutionStopped):
+                    if reply_gate:
+                        for text in reply_gate.stream(attempt, stream, execution):
+                            _reply_len += len(text)
+                            yield text
+                    else:
+                        for chunk in stream:
+                            if execution is not None and (code := execution.stop_code()):
+                                raise ExecutionStopped(code)
+                            if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+                                _reply_len += len(chunk.choices[0].delta.content)
+                                yield chunk.choices[0].delta.content
+                finally:
+                    if hasattr(stream, "close"):
+                        stream.close()
+                add_trace_step(_trace_id, "observe", "流式回复完成" if msg.tool_calls else "直接回复", f"长度:{_reply_len}", 0)
+            except (ContextBudgetExceeded, ExecutionStopped):
+                raise
+            except Exception as e:
+                if raise_on_error:
                     raise
-                except Exception as e:
-                    if raise_on_error:
-                        raise
+                if msg.tool_calls:
                     if not trace_id:
                         record_error("stream_error", str(e), "流式回复生成失败")
                     yield "数据已查询完成，但生成回复时遇到问题，请重试。"
-            else:
-                try:
-                    stream = complete(
-                        step="stream_reply", messages=payload, stream=True,
-                    )
-                    _reply_len = 0
-                    for chunk in stream:
-                        if execution is not None and (code := execution.stop_code()):
-                            raise ExecutionStopped(code)
-                        if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                            _reply_len += len(chunk.choices[0].delta.content)
-                            yield chunk.choices[0].delta.content
-                    add_trace_step(_trace_id, "observe", "直接回复", f"长度:{_reply_len}", 0)
-                except (ContextBudgetExceeded, ExecutionStopped):
-                    raise
-                except Exception:
-                    if raise_on_error:
-                        raise
+                else:
                     yield "正在处理您的请求，请稍后再试。"
 
             if _trace_id:

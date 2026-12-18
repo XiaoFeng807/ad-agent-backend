@@ -21,6 +21,7 @@ from anyio.to_thread import current_default_thread_limiter
 from backend import observability
 from backend.agent.agent_pool import AgentPool
 from backend.agent.llm_provider import ProviderFactory
+from backend.agent.reply_completion import ReplyContract
 from backend.agent.orchestrator import OrchestratorAgent
 from backend.agent.pipeline import PipelineCoordinator
 from backend.auth import auth
@@ -50,6 +51,9 @@ def tool_call(call_id, *, name=None, **arguments):
 
 
 class FixedModel:
+    # This local fixture intentionally omits finish_reason on both return shapes.
+    reply_contract = ReplyContract.LEGACY
+
     def __init__(self):
         self.chat = SimpleNamespace(completions=self)
         self.receipts = {}

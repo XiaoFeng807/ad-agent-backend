@@ -12,6 +12,7 @@ from backend.agent import orchestrator as orchestration
 from backend.agent.agent_pool import AgentPool
 from backend.agent.diagnosis import DIAGNOSIS_REQUEST
 from backend.agent.llm_provider import ProviderFactory
+from backend.agent.reply_completion import ReplyContract
 from backend.agent.request_budget import RequestBudget
 from backend.agent.tests.test_ad_diagnosis_eval import SEVEN_DAYS
 from backend.agent.tests.test_home_sse_tracing import FixedModel, HomeSSEFixture, tool_call
@@ -55,6 +56,10 @@ class HomeSSEBudgetTests(HomeSSEFixture):
         self.pool = AgentPool(min_size=1, max_size=1)
         self.server.agent_pool = self.pool
         self.orchestrator = self.pool._pool[0].orchestrator
+        # This isolated SDKCapture stream sends a null delta and [DONE].
+        # Declare the old iterator contract here, never on the SDK provider class.
+        self.enterContext(patch.object(self.orchestrator.data_agent.client, "stream_reply_contract",
+                                       ReplyContract.LEGACY, create=True))
         if archive := getattr(self, "archive_model_inputs", None):
             self.addCleanup(lambda: archive(self.id(), self.capture.requests))
 

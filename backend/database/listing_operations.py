@@ -266,15 +266,27 @@ def _date(value):
     return parsed
 
 
-def _window(sales, start, end):
+def sale_fact_state(point):
+    """The legacy integer/null representation remains valid for known and missing."""
+    if point.get("state") == "unresolved":
+        return "unresolved"
+    return "missing" if point["units"] is None else "known"
+
+
+def _window(sales, start, end, unresolved=()):
     span = (end - start).days + 1
     if not 1 <= span <= 90:
         raise ListingInvalid("invalid_listing_sales_window")
     days = [(start + timedelta(days=offset)).isoformat() for offset in range(span)]
-    points = [{"date": day, "units": sales.get(day)} for day in days]
+    affected = set(unresolved).intersection(days)
+    points = [{"date": day, "units": None, "state": "unresolved"} if day in affected
+              else {"date": day, "units": sales.get(day)} for day in days]
     covered = [point["units"] for point in points if point["units"] is not None]
-    return {"start_date": days[0], "end_date": days[-1], "days": points, "covered_days": len(covered),
-            "units": sum(covered) if len(covered) == span else None}
+    result = {"start_date": days[0], "end_date": days[-1], "days": points, "covered_days": len(covered),
+              "units": sum(covered) if len(covered) == span else None}
+    if affected:
+        result.update(state="unresolved", unresolved_days=sorted(affected))
+    return result
 
 
 def _current_order_sales(conn, target):
@@ -341,6 +353,8 @@ def read_order_sales_snapshot(conn, user_id, target, snapshot_id):
 
 def read_sales(conn, user_id, shop_id, marketplace_id, sku, baseline_start=None, baseline_end=None,
                current_start=None, current_end=None):
+    from backend.database import order_sales
+
     target = _scope(shop_id, marketplace_id, sku)
     if scope_error(conn, user_id, *_key(target)):
         return None
@@ -355,16 +369,18 @@ def read_sales(conn, user_id, shop_id, marketplace_id, sku, baseline_start=None,
              else json.loads(row["series"]) if row is not None else {})
     if sales is None:
         return None
+    unresolved = order_sales.unresolved_days(conn, user_id, target, snapshot["source"] if snapshot else None,
+                                             snapshot=snapshot)
     result = {"source": SOURCE, "target": target, "version": row["version"] if row is not None else None}
     if snapshot is not None:
         result["order_snapshot"] = _order_snapshot(snapshot)
     if baseline_start is None and baseline_end is None:
-        return {**result, "current": _window(sales, _date(current_start), _date(current_end))}
+        return {**result, "current": _window(sales, _date(current_start), _date(current_end), unresolved)}
     b_start, b_end, c_start, c_end = map(_date, (baseline_start, baseline_end, current_start, current_end))
     if b_end >= c_start or (b_end - b_start) != (c_end - c_start):
         raise ListingInvalid("invalid_listing_sales_window")
-    baseline = _window(sales, b_start, b_end)
-    current = _window(sales, c_start, c_end)
+    baseline = _window(sales, b_start, b_end, unresolved)
+    current = _window(sales, c_start, c_end, unresolved)
     first, second = baseline["units"], current["units"]
     delta = second - first if first is not None and second is not None else None
     return {**result, "baseline": baseline, "current": current,
@@ -480,6 +496,8 @@ def build_proposal(listing, facts, bullets, *, artifact_refs=None, sales=None, c
         if sales["target"] != target or sales["source"] != SOURCE:
             raise ListingInvalid("listing_evidence_mismatch")
         baseline, current = sales["baseline"], sales["current"]
+        if any(sale_fact_state(window) == "unresolved" for window in (baseline, current)):
+            raise ListingInvalid("listing_unresolved_sales")
         result["sales_basis"] = {"version": sales["version"],
             "evidence_sha256": _digest(sales), **dict(zip(
             _WINDOW_KEYS, (baseline["start_date"], baseline["end_date"], current["start_date"], current["end_date"]),
@@ -626,7 +644,7 @@ def _require_snapshot(conn, user_id, snapshot, *, trace_id=None, run_id=None, ch
             for row in snapshot["comparison_basis"]:
                 metric = verify("get_listing_sales", read_sales, row["target"], row["artifact_id"], dates,
                                 known=sales if row["target"] == target and conn.in_transaction else None)
-                if metric is None:
+                if not listing_evidence.complete_sales(metric):
                     raise ListingConflict("listing_evidence_changed")
                 comparison.append({"artifact_id": row["artifact_id"], "result": metric})
         report_basis = None
@@ -753,9 +771,67 @@ def _receipt(row):
             "source_trace_id": row["source_trace_id"], "approved_at": row["approved_at"]}
 
 
-def _summary(row, proposal):
+def read_task_receipt(conn, user_id, conversation_id, task_id, run_id, action_id, receipt_id, target):
+    """Read only an authorized original receipt, never the proposal or its evidence."""
+    row = conn.execute("""SELECT i.state, r.receipt_id, r.action_id, r.approved_by_user_id, r.approved_by_name,
+               r.committed_version, r.committed_bullets, r.execution_trace_id, r.approved_at,
+               t.trace_id AS source_trace_id
+        FROM listing_change_receipts r
+        JOIN inspection_tasks i ON i.receipt_id=r.receipt_id AND i.action_id=r.action_id
+        JOIN listing_change_proposals p ON p.action_id=r.action_id
+        JOIN chat_group_runs t ON t.run_id=p.run_id AND t.conversation_id=p.conversation_id
+        JOIN chat_groups g ON g.conversation_id=t.conversation_id
+        JOIN background_inspections b ON b.run_id=t.run_id AND b.user_id=g.user_id
+        JOIN chat_group_entries e ON e.id=b.answer_id AND e.id=p.entry_id AND e.run_id=t.run_id
+        JOIN listing_test_shops s ON s.shop_id=p.shop_id AND s.marketplace_id=p.marketplace_id AND s.user_id=g.user_id
+        JOIN listing_test_products l ON (l.shop_id,l.marketplace_id,l.sku)=(p.shop_id,p.marketplace_id,p.sku)
+        WHERE g.user_id=? AND t.conversation_id=? AND t.run_id=? AND r.action_id=? AND r.receipt_id=?
+          AND i.task_id=? AND i.current_run_id=t.run_id AND i.state='completed'
+          AND i.user_id=g.user_id AND i.conversation_id=t.conversation_id
+          AND (p.shop_id,p.marketplace_id,p.sku)=(?,?,?) AND t.status='completed'
+          AND b.finalized=1 AND e.kind='assistant'""",
+        (user_id, conversation_id, run_id, action_id, receipt_id, task_id, *_key(target))).fetchone()
+    return {"state": row["state"], "receipt": _receipt(row)} if row is not None else None
+
+
+def require_sales_correction(conn, task, target, windows, old_snapshot):
+    """One narrow exception to holding the queue. A generic approval conflict is not enough."""
+    owner, group = task["user_id"], task["conversation_id"]
+    row, proposal, source = _action(conn, owner, group, task["current_run_id"], task["action_id"])
+    basis = proposal.get("sales_basis") or {}
+    if (row["receipt_id"] is None and proposal["target"] == target
+            and [basis.get(k) for k in _WINDOW_KEYS] == list(windows)
+            and basis.get("order_snapshot") == old_snapshot and source.get("publication")):
+        try:
+            _require_snapshot(conn, owner, proposal, conversation_id=group, previous_sales=source.get("metrics"))
+        except ListingSalesChanged:
+            return
+    raise ListingConflict("listing_correction_unproven")
+
+
+def _expired(conn, row):
+    if row["receipt_id"] is not None:
+        return False
+    from backend.database import background_inspections, chat_groups, inspection_tasks
+
+    # A missing publication in the answer cannot turn a retired proposal into an ordinary live card.
+    task = inspection_tasks.for_run(conn, row["run_id"])
+    if not task:
+        if json.loads(row["details"] or "{}").get("publication"):
+            raise ListingNotFound
+        return False
+    try:
+        action = background_inspections.retired_action(conn, task)
+    except chat_groups.GroupNotFound:
+        raise ListingNotFound from None
+    if (task["current_run_id"] == row["run_id"] and row["action_id"] != (action or task["action_id"])):
+        raise ListingNotFound
+    return action == row["action_id"]
+
+
+def _summary(row, proposal, *, expired=False):
     receipt = _receipt(row)
-    state = "approved" if receipt else "pending"
+    state = "approved" if receipt else ("expired" if expired else "pending")
     return {"action_id": row["action_id"], "conversation_id": row["conversation_id"], "run_id": row["run_id"],
             "entry_id": f"entry:{row['entry_id']}", "target": proposal["target"],
             "expected_version": proposal["original_version"], "status": state, "state": state,
@@ -765,18 +841,29 @@ def _summary(row, proposal):
 def group_proposals(conn, user_id, conversation_id):
     result = {}
     for row in conn.execute(_ACTIONS + " ORDER BY p.entry_id", (user_id, conversation_id)).fetchall():
-        result.setdefault(row["entry_id"], []).append(_summary(row, json.loads(row["snapshot"])))
+        proposal = json.loads(row["snapshot"])
+        if row["receipt_id"] is None and not _proposal_order_access(conn, user_id, proposal, current=True):
+            continue
+        try:
+            summary = _summary(row, proposal, expired=_expired(conn, row))
+        except ListingNotFound:
+            # Quarantine only the unprovable card, not the other receipts in the group.
+            continue
+        result.setdefault(row["entry_id"], []).append(summary)
     return result
 
 
-def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=False):
+def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=False, check_pending=True):
     """Read the receipt or recheck a pending action, including legacy review callers."""
     row, proposal, source = _action(conn, user_id, conversation_id, run_id, action_id)
     listing = read_listing(conn, user_id, *_key(proposal["target"]))
     if listing is None:
         raise ListingNotFound
     order_access = _proposal_order_access(conn, user_id, proposal)
-    result = {**_summary(row, proposal), "source_trace_id": row["source_trace_id"], "listing": listing}
+    expired = _expired(conn, row)
+    result = {**_summary(row, proposal, expired=expired), "source_trace_id": row["source_trace_id"], "listing": listing}
+    if expired:
+        result["approval_blocked"] = "该提案已失效，请查看新的巡检结果"
     selected = {bullet["fact_id"] for bullet in proposal["bullets"]}
     originals_visible = _fact_sources_visible(conn, user_id, proposal["target"], source["facts"]["facts"],
                                               proposal.get("product_sources"), selected)
@@ -787,13 +874,17 @@ def read_action(conn, user_id, conversation_id, run_id, action_id, *, review=Fal
             result["publication"] = publication
     if source.get("publication") and row["receipt_id"] is not None:
         result["review_available"] = all(_sales_visible(conn, user_id, sale) for sale in _proposal_sales(proposal))
-    if result["state"] == "pending":
+    if check_pending and result["state"] in ("pending", "expired"):
+        from backend.database import inspection_tasks
+
         if row["archived"]:
             result["approval_blocked"] = "工作群已归档"
         else:
             try:
                 _require_snapshot(conn, user_id, proposal, reviewed_listing=listing if conn.in_transaction else None,
                                   conversation_id=conversation_id, previous_sales=source.get("metrics"))
+                if source.get("publication") and inspection_tasks.action_superseded(conn, run_id, action_id):
+                    raise ListingConflict("listing_evidence_changed")
             except ListingSalesChanged as error:
                 result["approval_block_reason"] = {"code": error.code, "previous_units": error.previous_units,
                                                    "current_units": error.current_units}
@@ -809,8 +900,13 @@ def approve(conn, user_id, conversation_id, run_id, action_id, execution_trace_i
         return read_action(conn, user_id, conversation_id, run_id, action_id)
     if row["archived"]:
         raise ListingConflict("listing_group_archived")
+    expired = _expired(conn, row)
     _require_snapshot(conn, user_id, proposal, trace_id=execution_trace_id, run_id=run_id, checkpoint="approval",
                       conversation_id=conversation_id, previous_sales=source.get("metrics"))
+    from backend.database import inspection_tasks
+
+    if expired or (source.get("publication") and inspection_tasks.action_superseded(conn, run_id, action_id)):
+        raise ListingConflict("listing_evidence_changed")
     key = _key(proposal["target"])
     version = proposal["original_version"]
     bullets = _json(proposal["after_bullets"])
@@ -819,9 +915,12 @@ def approve(conn, user_id, conversation_id, run_id, action_id, execution_trace_i
     if updated.rowcount != 1:
         raise ListingConflict("listing_version_changed")
     username = conn.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()["username"]
+    receipt_id = uuid4().hex
     conn.execute("INSERT INTO listing_change_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                 (uuid4().hex, action_id, user_id, username, version + 1, bullets, execution_trace_id,
+                 (receipt_id, action_id, user_id, username, version + 1, bullets, execution_trace_id,
                   _now().astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")))
+    if source.get("publication"):
+        inspection_tasks.record_receipt(conn, run_id, action_id, receipt_id)
     return read_action(conn, user_id, conversation_id, run_id, action_id)
 
 
@@ -852,12 +951,13 @@ def read_cycle_review(conn, user_id, conversation_id, run_id, action_id):
         raise ListingConflict("listing_evidence_changed")
     today = _review_day().isoformat()
     current = _window({point["date"]: point["units"] for point in sales["current"]["days"]
-                       if point["date"] < today}, start, end)
-    missing = [point["date"] for point in current["days"] if point["units"] is None]
-    change = None if missing else current["units"] - baseline["units"]
+                       if point["date"] < today}, start, end,
+                      [day for day in sales["current"].get("unresolved_days", ()) if day < today])
+    missing = [point["date"] for point in current["days"] if sale_fact_state(point) == "missing"]
+    change = None if current["units"] is None else current["units"] - baseline["units"]
     result = {"target": target, "receipt_id": row["receipt_id"], "action_id": action_id,
             "sales_timezone": SALES_TIMEZONE, "approved_day": approved_day.isoformat(),
-            "status": "incomplete" if missing else "complete", "baseline": baseline, "current": current,
+              "status": "incomplete" if current["units"] is None else "complete", "baseline": baseline, "current": current,
             "missing_dates": missing, "units_delta": change,
             "units_change_pct": round(change * 100 / baseline["units"], 6) if change is not None and baseline["units"] else None}
     if publication := source.get("publication"):
@@ -871,8 +971,8 @@ def read_cycle_review(conn, user_id, conversation_id, run_id, action_id):
                       publication=publication, baseline_snapshot=original_snapshot, observation_snapshot=current_snapshot,
                       observation_inspection=dict(follow_up) if follow_up else None,
                       known_units=sum(point["units"] for point in current["days"] if point["units"] is not None),
-                      effect_status="unknown", recommendation=("补齐缺报日期后继续比较。" if missing
-                                                               else "继续观察同期销量和其他影响因素。"))
+                      effect_status="unknown", recommendation=("核对订单冲突后继续比较。" if current.get("unresolved_days")
+                          else "补齐缺报日期后继续比较。" if missing else "继续观察同期销量和其他影响因素。"))
     return result
 
 

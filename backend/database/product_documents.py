@@ -23,6 +23,16 @@ SCHEMA = (
         start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, content TEXT NOT NULL, embedding BLOB NOT NULL
     )""",
     """CREATE INDEX IF NOT EXISTS product_document_chunks_source ON product_document_chunks (source_id, strategy)""",
+    """CREATE TABLE IF NOT EXISTS product_spec_fact_receipts (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL, bucket TEXT NOT NULL,
+        shop_id TEXT NOT NULL, marketplace_id TEXT NOT NULL, sku TEXT NOT NULL,
+        topic TEXT NOT NULL, version TEXT NOT NULL, chunk_id TEXT NOT NULL,
+        document_id TEXT NOT NULL, location TEXT NOT NULL,
+        start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, quote TEXT NOT NULL,
+        UNIQUE (user_id, bucket, shop_id, marketplace_id, sku, topic)
+    )""",
+    """CREATE INDEX IF NOT EXISTS product_spec_fact_receipts_latest ON product_spec_fact_receipts (user_id, id)""",
 )
 
 SCOPE_KEYS = ("shop_id", "marketplace_id", "sku")
@@ -120,6 +130,17 @@ def active_version(conn, scope):
         scope,
     ).fetchone()
     return release["version"] if release else None
+
+
+def active_spec_release(conn, user_id, scope):
+    return conn.execute(
+        """SELECT r.id, r.version, r.fingerprint, r.evidence_rules
+           FROM product_document_releases r
+           JOIN listing_test_products p USING (shop_id, marketplace_id, sku)
+           JOIN listing_test_shops s USING (shop_id, marketplace_id)
+           WHERE s.user_id=? AND r.shop_id=? AND r.marketplace_id=? AND r.sku=? AND r.active=1""",
+        (user_id, *scope),
+    ).fetchone()
 
 
 def current_chunk_ids(conn, user_id, scope, version, chunk_ids):

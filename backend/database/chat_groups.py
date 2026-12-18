@@ -264,7 +264,10 @@ def _stored_reply_details(value):
         details = json.loads(value) if value else None
     except ValueError:
         return {}
-    return details if isinstance(details, dict) else {}
+    if not isinstance(details, dict):
+        return {}
+    details.pop("_inspection_proof", None)  # internal verification data, never extra model context
+    return details
 
 
 def _sales_summary(metrics, *, olist):
@@ -408,6 +411,16 @@ class GroupRun:
     product_context: dict | None = None
     slot_acquired_ns: int | None = None
     check_progress_session: Callable | None = field(default=None, repr=False, compare=False)
+    source_receipts: tuple[tuple[int, str], ...] = field(default=(), repr=False, compare=False)
+
+    def changed_source_receipts(self, history):
+        """Reproject the admitted receipts using a fresh catalog snapshot."""
+        copies = [{"role": "assistant", "content": content} for _, content in self.source_receipts]
+        with closing(chat_storage.connect(read_only=True)) as conn:
+            conn.execute("BEGIN")
+            product_receipt_history.filter_receipts(conn, self.user_id, copies)
+        return {index: copy["content"] for (index, _), copy in zip(self.source_receipts, copies)
+                if copy["content"] != history[index]["content"]}
 
     def _entry(self, conn, kind, content, priority=1, details=None):
         return conn.execute(
@@ -511,20 +524,24 @@ class GroupRun:
             ).fetchone()["status"]
 
 
+def _require_capacity(conn, user_id):
+    user_limit, global_limit = INFLIGHT_LIMITS or (0, 0)
+    counts = conn.execute(
+        "SELECT count(*) AS total, count(CASE WHEN user_id=? THEN 1 END) AS owned "
+        "FROM chat_group_run_slots WHERE released_ns IS NULL", (user_id,),
+    ).fetchone()
+    if user_limit and counts["owned"] >= user_limit:
+        raise GroupCapacityExceeded("account_inflight_exceeded")
+    if global_limit and counts["total"] >= global_limit:
+        raise GroupCapacityExceeded("global_inflight_exceeded")
+
+
 def _accept(conn, user_id, conversation_id, trace_id, message, priority, *, background=False, requested_at=None):
     requested_at = requested_at or alert_review.now()
     run_id = uuid4().hex
     track_slot = (background or INFLIGHT_LIMITS is not None) and not mysql_diagnosis.is_mysql(conn)
     if track_slot:
-        user_limit, global_limit = INFLIGHT_LIMITS or (0, 0)
-        counts = conn.execute(
-            "SELECT count(*) AS total, count(CASE WHEN user_id=? THEN 1 END) AS owned "
-            "FROM chat_group_run_slots WHERE released_ns IS NULL", (user_id,),
-        ).fetchone()
-        if user_limit and counts["owned"] >= user_limit:
-            raise GroupCapacityExceeded("account_inflight_exceeded")
-        if global_limit and counts["total"] >= global_limit:
-            raise GroupCapacityExceeded("global_inflight_exceeded")
+        _require_capacity(conn, user_id)
     rows = conn.execute(
             "SELECT e.kind, e.content, e.priority, e.details, r.status " + _ENTRIES
             + " AND r.status NOT IN ('superseded', 'stopped') AND e.kind IN ('user', 'assistant') ORDER BY e.id DESC LIMIT 49",
@@ -557,8 +574,8 @@ def _accept(conn, user_id, conversation_id, trace_id, message, priority, *, back
     if conversation_id == _legacy_id(user_id) and len(prior) < 49:
         prior = _legacy_entries(conn, user_id, limit=49 - len(prior)) + prior
     context = [{"role": row["kind"], "content": row["content"] or "", "priority": row["priority"]} for row in prior]
-    if not mysql_diagnosis.is_mysql(conn):
-        product_receipt_history.filter_choices(conn, user_id, context)
+    source_receipts = () if mysql_diagnosis.is_mysql(conn) else product_receipt_history.source_receipt_snapshot(context)
+    product_receipt_history.filter_receipts(conn, user_id, context)
     context.append({"role": "user", "content": message, "priority": priority})
     conn.execute(
         "INSERT INTO chat_group_runs (run_id, conversation_id, trace_id, status) VALUES (?, ?, ?, 'running')",
@@ -570,7 +587,8 @@ def _accept(conn, user_id, conversation_id, trace_id, message, priority, *, back
         acquired_ns = time_ns()
         conn.execute("INSERT INTO chat_group_run_slots (run_id, user_id, acquired_ns) VALUES (?, ?, ?)",
                      (run_id, user_id, acquired_ns))
-    return GroupRun(user_id, conversation_id, run_id, trace_id, message_id, requested_at, product_context, acquired_ns), context
+    return GroupRun(user_id, conversation_id, run_id, trace_id, message_id, requested_at, product_context, acquired_ns,
+                    source_receipts=source_receipts), context
 
 
 @dataclass(frozen=True)
@@ -666,12 +684,25 @@ def _require_running(row):
         raise GroupConflict("本轮已结束，请发起新一轮" if row["status"] != "superseded" else "本轮已被替换，请刷新工作群")
 
 
-def stop(user_id, conversation_id, run_id):
+@contextmanager
+def _stop_transaction(authorize):
     with _write() as conn:
+        if authorize is not None:
+            authorize(conn)
+        yield conn
+        # A session may expire while writing or reading a previous stop record.
+        if authorize is not None:
+            authorize(conn)
+
+
+def stop(user_id, conversation_id, run_id, *, authorize=None):
+    with _stop_transaction(authorize) as conn:
         row = _change_run(conn, user_id, conversation_id, run_id)
         if row["status"] == "stopped":
             entry = conn.execute("SELECT details FROM chat_group_entries WHERE run_id=? AND kind='stop'",
                                  (run_id,)).fetchone()
+            if entry is None:
+                raise GroupConflict("本轮已结束，请发起新一轮")
             return json.loads(entry["details"])
         if row["status"] == "completed":
             raise GroupConflict("本轮答案已提交，可刷新工作群查看")

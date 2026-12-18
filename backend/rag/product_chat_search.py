@@ -12,7 +12,7 @@ from backend.database import database, listing_operations, product_documents
 from backend.observability import add_trace_step, record_late_product_rerank
 from backend.rag import product_candidate_admission
 from backend.rag import product_evidence as rag
-from backend.rag import product_scope
+from backend.rag import product_scope, product_spec_fact_reuse
 from backend.rag.product_rerank_queue import RerankQueue
 
 TOP_K = 5
@@ -151,7 +151,8 @@ def _conflicting_skus(conn, user_id, scope, query):
     ))
 
 
-def search(user_id, target, query, *, check_session, trace_id=None, cancelled=lambda: False, budget=None):
+def search(user_id, target, query, *, check_session, trace_id=None, cancelled=lambda: False, budget=None,
+           reuse_bucket=None):
     query = query.strip()
     enabled = settings.PRODUCT_RERANK_ENABLED and user_id in settings.PRODUCT_RERANK_USER_IDS
     r4 = settings.PRODUCT_R4_CPU_ENABLED
@@ -188,18 +189,23 @@ def search(user_id, target, query, *, check_session, trace_id=None, cancelled=la
         if not 1 <= len(query) <= 500:
             raise ValueError("invalid query length")
         trace["blocked_at"] = "before_retrieval"
+        result = None
         with closing(database.get_db(read_only=True)) as conn:
             conn.execute("BEGIN")
             if not check_session(conn) or listing_operations.scope_error(conn, user_id, *scope):
                 raise listing_operations.ListingNotFound
             trace["selected_sku"] = scope[2]
             conflicts = _conflicting_skus(conn, user_id, scope, query)
+            if not conflicts and reuse_bucket:
+                result, trace["reuse_reason"] = product_spec_fact_reuse.lookup(conn, user_id, reuse_bucket, scope, query)
         if conflicts:
             trace.update(status="sku_conflict", admission_reason="sku_conflict",
                          candidate_ids=[], citation_ids=[])
             return {"status": "sku_conflict"}
         del trace["blocked_at"]
-        if enabled:
+        if result is not None:
+            trace.update(path="spec_fact_reuse", candidate_ids=[])
+        elif enabled:
             result = _gray_search(user_id, target, query, check_session, trace_id, cancelled, trace, cpu_search,
                                   candidate_selection=candidate_selection)
         else:
@@ -207,7 +213,7 @@ def search(user_id, target, query, *, check_session, trace_id=None, cancelled=la
         if result is not None and not cancelled() and not current(
             user_id, target, check_session, result, result["evidence"],
         ):
-            if "cpu_path" in trace:
+            if "cpu_path" in trace or result.get("reused_spec_fact"):
                 raise listing_operations.ListingNotFound
             result = cpu_search("scope_changed_before_return")
             if result is not None and not current(user_id, target, check_session, result, result["evidence"]):

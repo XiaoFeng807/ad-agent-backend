@@ -171,11 +171,16 @@ def get_daily_trend(days=7, user_id=None):
 def get_plans_summary(user_id=None):
     """获取广告计划列表，可按属主过滤。"""
     with closing(_home_read_db()) as conn:
+        archive_filter = "" if is_mysql(conn) else " AND archived_at IS NULL"
         if user_id is None:
-            rows = conn.execute("SELECT * FROM ad_plans ORDER BY id").fetchall()
+            rows = conn.execute("SELECT * FROM ad_plans WHERE 1=1" + archive_filter + " ORDER BY id").fetchall()
         else:
-            rows = conn.execute("SELECT * FROM ad_plans WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
-    return [dict(r) for r in rows]
+            rows = conn.execute("SELECT * FROM ad_plans WHERE user_id=?" + archive_filter + " ORDER BY id",
+                                (user_id,)).fetchall()
+    plans = [dict(row) for row in rows]
+    for plan in plans:
+        plan.pop("archived_at", None)
+    return plans
 
 
 def get_alerts(unread_only=False, user_id=None):
@@ -323,14 +328,15 @@ def update_daily_budget(account_id, amount, user_id=None):
 def toggle_plan_status(plan_id, user_id):
     """切换当前用户的计划状态（暂停/启用）。"""
     from backend.database.database import get_db
-    with closing(get_db()) as conn, conn:
-        row = conn.execute(
-            "UPDATE ad_plans SET status=CASE WHEN status='active' THEN 'paused' ELSE 'active' END "
-            "WHERE id=? AND user_id=? RETURNING status", (plan_id, user_id),
-        ).fetchone()
-    if not row:
-        return {"success": False, "message": "计划不存在"}
-    return {"success": True, "message": "ok", "new_status": row["status"]}
+    from backend.database import plan_lifecycle
+    try:
+        with closing(get_db()) as conn, conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE")
+            status = plan_lifecycle.toggle(conn, plan_id, user_id)
+    except plan_lifecycle.PlanRejected as error:
+        return {"success": False, "message": error.detail}
+    return {"success": True, "message": "ok", "new_status": status}
 
 
 def create_alert(type, message, level="warning", user_id=None):

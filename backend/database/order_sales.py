@@ -10,6 +10,8 @@ from backend.database import listing_operations as listing, orders
 
 
 COUNTED_STATUSES = ("Shipped", "SHIPPED")
+CANCELED_STATUSES = ("CANCELED", "CANCELLED")
+WAITING_STATUSES = ("PENDING", "UNSHIPPED")
 TARGET_FIELDS = ("shop_id", "marketplace_id", "sku")
 
 SCHEMA = (
@@ -41,6 +43,9 @@ SCHEMA = (
     """CREATE UNIQUE INDEX IF NOT EXISTS order_sales_inputs_accepted
         ON order_sales_inputs (source, shop_id, order_id, stored_updated_at) WHERE stored_updated_at IS NOT NULL""",
     """CREATE INDEX IF NOT EXISTS order_sales_inputs_batch ON order_sales_inputs (batch_id, id)""",
+    """CREATE INDEX IF NOT EXISTS order_sales_inputs_conflicts
+        ON order_sales_inputs (source, shop_id, order_id, source_updated_at)
+        WHERE outcome='conflicting_revision'""",
     """CREATE TABLE IF NOT EXISTS order_sales_publications (
         sequence INTEGER PRIMARY KEY, publication_id TEXT NOT NULL UNIQUE,
         snapshot_id TEXT NOT NULL UNIQUE REFERENCES listing_order_sales_snapshots(snapshot_id),
@@ -152,6 +157,37 @@ def _order_json(order):
     return {**order._asdict(), "items": [item._asdict() for item in order.items]}
 
 
+def _open_conflicts(conn, scope):
+    # Keep the first audit ID for each normalized variant. Replays add audit rows,
+    # but only a strictly newer accepted order can resolve the conflict.
+    return conn.execute("""SELECT a.order_id,a.source_updated_at,a.original,min(a.id) AS input_id
+        FROM order_sales_inputs a
+        LEFT JOIN shop_orders o USING (source,shop_id,order_id)
+        WHERE (a.source,a.shop_id)=(?,?) AND a.outcome='conflicting_revision'
+          AND (o.source_updated_at IS NULL OR a.source_updated_at >=
+               CASE WHEN substr(o.source_updated_at,20)='Z'
+                    THEN substr(o.source_updated_at,1,19) || '.000000Z' ELSE o.source_updated_at END)
+        GROUP BY a.order_id,a.source_updated_at,a.original
+        ORDER BY a.order_id,a.source_updated_at,input_id""", scope)
+
+
+def _can_resolve(order, mappings):
+    status = (order.status or "").upper()
+    if status in CANCELED_STATUSES:
+        return True
+    if order.status not in COUNTED_STATUSES and status not in WAITING_STATUSES:
+        return False
+    if not order.ordered_at or not order.items or any(not item.sku for item in order.items):
+        return False
+    for item in order.items:
+        identity = (item.product_id or "", item.sku)
+        if identity not in mappings and any(
+            sku == item.sku or (product and product == item.product_id) for product, sku in mappings
+        ):
+            return False
+    return status in WAITING_STATUSES or all(item.quantity is not None and item.quantity >= 0 for item in order.items)
+
+
 def _select_inputs(conn, scope, records, cutoff):
     grouped = defaultdict(list)
     for record in records:
@@ -159,12 +195,35 @@ def _select_inputs(conn, scope, records, cutoff):
         order = _normalized(order)
         grouped[order.order_id].append((order, origin))
 
+    unresolved = {}
+    conflict_variants = defaultdict(set)
+    for row in _open_conflicts(conn, scope):
+        identity, revision = row["order_id"], row["source_updated_at"]
+        unresolved[identity] = revision
+        conflict_variants[identity, revision].add(row["original"])
+    mappings = None
     for order_id, candidates in sorted(grouped.items()):
         previous, stored_stamp = _stored_order(conn, scope, order_id)
         prior = previous.source_updated_at if previous else None
-        latest = max((order.source_updated_at for order, _ in candidates if order.source_updated_at <= cutoff),
-                     default="")
-        top = {order for order, _ in candidates if order.source_updated_at == latest}
+        conflict = unresolved.get(order_id)
+        available = defaultdict(set)
+        for order, _ in candidates:
+            revision = order.source_updated_at
+            if revision <= cutoff and (prior is None or revision >= prior):
+                available[revision].add(order)
+        conflicts = {revision for revision, variants in available.items()
+                     if len(variants) > 1 or (revision == prior and variants != {previous})}
+        if conflict is not None:
+            conflicts.add(conflict)
+        boundary = max(conflicts, default=None)
+        if boundary is None:
+            accepted_revision = max(available, default=None)
+        else:
+            if mappings is None:
+                mappings = _mappings(conn, scope)
+            accepted_revision = max((revision for revision, variants in available.items()
+                                     if revision > boundary and _can_resolve(next(iter(variants)), mappings)),
+                                    default=None)
         traced = stored_stamp is not None and conn.execute("""SELECT 1 FROM order_sales_inputs
             WHERE source=? AND shop_id=? AND order_id=? AND stored_updated_at=?""",
             (*scope, order_id, stored_stamp)).fetchone() is not None
@@ -174,25 +233,34 @@ def _select_inputs(conn, scope, records, cutoff):
             accepted_stamp = None
             if revision > cutoff:
                 outcome = "after_cutoff"
-            elif prior is not None and revision < prior:
+            elif (prior is not None and revision < prior) or (conflict is not None and revision < conflict):
                 outcome = "stale_revision"
+            elif revision in conflicts and order != previous:
+                candidate = _json(_order_json(order))
+                variants = conflict_variants[order_id, revision]
+                outcome = "duplicate_revision" if candidate in variants else "conflicting_revision"
+                variants.add(candidate)
             elif revision == prior:
-                if order != previous:
-                    outcome = "conflicting_revision"
-                elif traced:
+                if traced:
                     outcome = "duplicate_revision"
                 else:
                     outcome, accepted_stamp, traced = "verified_existing", stored_stamp, True
-            elif revision != latest:
-                outcome = "superseded_in_batch"
-            elif len(top) > 1:
-                outcome = "conflicting_revision"
+            elif revision != accepted_revision:
+                if boundary is not None and revision > (accepted_revision or boundary):
+                    outcome = "incomplete_revision"
+                else:
+                    outcome = "superseded_in_batch"
             elif accepted_new:
                 outcome = "duplicate_revision"
             else:
                 outcome, accepted_stamp = "accepted", revision
                 accepted_new = True
             yield order, origin, outcome, accepted_stamp
+
+
+def _mappings(conn, scope):
+    return {(row["product_id"], row["sku"]): row["marketplace_id"] for row in conn.execute(
+        "SELECT product_id,sku,marketplace_id FROM order_sales_mappings WHERE source=? AND shop_id=?", scope)}
 
 
 def _projection_config(conn, user_id, scope, horizon):
@@ -208,9 +276,80 @@ def _projection_config(conn, user_id, scope, horizon):
         if coverage is not None:
             coverage["declared_by_user_id"] = row["declared_by_user_id"]
         sites[row["marketplace_id"]] = (row["user_id"] == user_id, ZoneInfo(row["timezone"]), coverage)
-    mappings = {(row["product_id"], row["sku"]): row["marketplace_id"] for row in conn.execute(
-        "SELECT product_id,sku,marketplace_id FROM order_sales_mappings WHERE source=? AND shop_id=?", scope)}
-    return sites, mappings
+    return sites, _mappings(conn, scope)
+
+
+def _last_sync_cutoff(conn, scope):
+    return conn.execute("""SELECT max(window_end) FROM order_ingestion_runs WHERE source=? AND shop_id=?
+        AND operation='sync' AND outcome='succeeded'""", scope).fetchone()[0]
+
+
+def _conflict_days(conn, scope, sites, mappings):
+    """Return affected site/SKU days and their stable input references."""
+    conflicts = defaultdict(list)
+    for row in _open_conflicts(conn, scope):
+        conflicts[row["order_id"]].append(row)
+    if not conflicts:
+        return {}
+
+    by_sku = defaultdict(set)
+    by_product = defaultdict(set)
+    for (product, sku), site in mappings.items():
+        by_sku[sku].add((site, sku))
+        if product:
+            by_product[product].add((site, sku))
+
+    affected = defaultdict(lambda: defaultdict(set))
+    for order_id, rows in conflicts.items():
+        variants = [json.loads(row["original"]) for row in rows]
+        references = {row["input_id"] for row in rows}
+        previous, stored_stamp = _stored_order(conn, scope, order_id)
+        if previous is not None:
+            variants.append(_order_json(previous))
+            source = conn.execute("""SELECT id FROM order_sales_inputs
+                WHERE (source,shop_id,order_id,stored_updated_at)=(?,?,?,?)""",
+                                  (*scope, order_id, stored_stamp)).fetchone()
+            if source is not None:
+                references.add(source["id"])
+        for order in variants:
+            status = (order["status"] or "").upper()
+            if status in CANCELED_STATUSES or status in WAITING_STATUSES or not order["ordered_at"]:
+                continue
+            ordered_at = _timestamp(order["ordered_at"])
+            for item in order["items"]:
+                sku, product = item["sku"], item["product_id"]
+                site = mappings.get((product or "", sku))
+                if site is None:
+                    # Use a partial identifier only when it proves one registered target.
+                    # Contradictory pairs, ambiguous targets and undated variants stay in the audit.
+                    targets = by_product.get(product) if not sku else by_sku.get(sku) if not product else None
+                    if not targets or len(targets) != 1:
+                        continue
+                    site, sku = next(iter(targets))
+                zone = sites[site][1]
+                day = ordered_at.astimezone(zone).date().isoformat()
+                affected[site, sku][day].update(references)
+    return affected
+
+
+def unresolved_days(conn, user_id, target, source, *, snapshot=None):
+    """Check the current scoped facts, including conflicts predating this schema."""
+    if listing.scope_error(conn, user_id, *(target[field] for field in TARGET_FIELDS)):
+        return []
+    if source is None and snapshot is not None:
+        source = snapshot["source"]
+    shop_id, site, sku = (target[field] for field in TARGET_FIELDS)
+    if source is None:
+        row = conn.execute("""SELECT source FROM order_sales_sites
+            WHERE shop_id=? AND marketplace_id=?""", (shop_id, site)).fetchone()
+        if row is None:
+            return []
+        source = row["source"]
+    if not orders.has_access(conn, user_id, source, shop_id):
+        return []
+    scope = (source, shop_id)
+    sites, mappings = _projection_config(conn, user_id, scope, _last_sync_cutoff(conn, scope))
+    return sorted(_conflict_days(conn, scope, sites, mappings).get((site, sku), ()))
 
 
 def _resolution(sites, mappings, order, item, *, readable_only=True):
@@ -242,8 +381,7 @@ def import_sync(conn, user_id, source, shop_id, records, *, window, pages):
     if written != (len(accepted), sum(len(order.items) for order in accepted)):
         raise orders.IngestionConflict("order_sales_storage_conflict")
     batch = orders.record_run(conn, *scope, "sync", window=window, pages=pages, written=written)
-    horizon = conn.execute("""SELECT max(window_end) FROM order_ingestion_runs WHERE source=? AND shop_id=?
-        AND operation='sync' AND outcome='succeeded'""", scope).fetchone()[0]
+    horizon = _last_sync_cutoff(conn, scope)
     sites, mappings = _projection_config(conn, user_id, scope, horizon)
     for order, origin, outcome, accepted_stamp in selected:
         issues = {item.item_id: reason for item in order.items
@@ -265,13 +403,16 @@ def _current_lines(conn, scope):
         WHERE o.source=? AND o.shop_id=? ORDER BY o.order_id,i.item_id""", scope)
 
 
-def _removed(conn, scope, previous, inputs):
+def _removed(conn, scope, previous, inputs, unresolved):
     if previous is None:
         return []
     current = {(line["input_id"], line["item_id"], line["day"]) for line in inputs}
     result = []
     for old in json.loads(previous["evidence"])["inputs"]:
         if (old["input_id"], old["item_id"], old["day"]) in current:
+            continue
+        if old["day"] in unresolved:
+            result.append({"previous": old, "replacement": None, "reason": "unresolved_order_revision"})
             continue
         replacement = conn.execute("""SELECT a.id AS input_id,a.batch_id,a.source_updated_at
             FROM shop_orders o JOIN order_sales_inputs a ON a.source=o.source AND a.shop_id=o.shop_id
@@ -284,10 +425,15 @@ def _removed(conn, scope, previous, inputs):
 
 def _publish(conn, user_id, scope, sites, mappings, batch_id):
     source, shop_id = scope
+    unresolved = _conflict_days(conn, scope, sites, mappings)
+    previously_projected = {(row["marketplace_id"], row["sku"]) for row in conn.execute(
+        """SELECT DISTINCT marketplace_id,sku FROM listing_order_sales_snapshots
+            WHERE shop_id=? AND source=?""", (shop_id, source)
+    )}
     configured = defaultdict(list)
     for (product, sku), site in mappings.items():
         _, _, coverage = sites[site]
-        if coverage is not None:
+        if coverage is not None or (site, sku) in unresolved or (site, sku) in previously_projected:
             configured[site, sku].append(product or None)
     if not configured:
         return
@@ -314,13 +460,18 @@ def _publish(conn, user_id, scope, sites, mappings, batch_id):
         key = site, sku
         target = _target(shop_id, site, sku)
         readable, zone, coverage = sites[site]
-        series = dict.fromkeys(coverage["days"].keys() - unverified[key], 0)
+        affected = unresolved.get(key, {})
+        covered = coverage["days"].keys() if coverage else set()
+        series = dict.fromkeys(covered - unverified[key] - affected.keys(), 0)
         lines = [line for line in inputs[key] if line["day"] in series]
         for line in lines:
             series[line["day"]] += line["quantity"]
         evidence = {"timezone": zone.key, "counted_statuses": COUNTED_STATUSES, "coverage": coverage,
                     "mapping": sorted(products, key=lambda value: value or ""), "inputs": lines,
                     "unverified_days": sorted(unverified[key])}
+        if affected:
+            evidence["unresolved_days"] = sorted(affected)
+            evidence["unresolved_inputs"] = {day: sorted(refs) for day, refs in affected.items()}
         source_revision = _digest(evidence)
         pending_key = (*scope, site, sku)
         previous = conn.execute("""SELECT s.source,s.source_revision,p.evidence FROM listing_order_sales_snapshots s
@@ -345,7 +496,7 @@ def _publish(conn, user_id, scope, sites, mappings, batch_id):
             conn.execute("""INSERT INTO order_sales_publications
                 (publication_id,snapshot_id,batch_id,published_by_user_id,evidence,removed) VALUES (?,?,?,?,?,?)""",
                 (f"osp_{snapshot_id}", snapshot_id, batch_id, user_id, _json(evidence),
-                 _json(_removed(conn, scope, previous if previous and previous["evidence"] else None, lines))))
+                 _json(_removed(conn, scope, previous if previous and previous["evidence"] else None, lines, affected))))
 
 
 _VISIBLE_PUBLICATIONS = """
@@ -382,9 +533,25 @@ def read_publication(conn, user_id, publication_id):
     evidence = json.loads(result.pop("evidence"))
     if published is None or _digest(evidence) != result["source_revision"]:
         return None
+    target = result["target"]
+    latest = listing._current_order_sales(conn, target)
+    is_current = latest is not None and latest["snapshot_id"] == result["snapshot_id"]
+    if is_current:
+        pending = conn.execute("""SELECT 1 FROM order_sales_pending
+            WHERE (shop_id,marketplace_id,sku)=(?,?,?)""", tuple(target[field] for field in TARGET_FIELDS)).fetchone()
+        actual_days = unresolved_days(conn, user_id, target, result["source"], snapshot=latest)
+        is_current = (pending is None and actual_days == evidence.get("unresolved_days", [])
+                      and published["series"].keys().isdisjoint(actual_days))
     batch = conn.execute("SELECT * FROM order_ingestion_runs WHERE id=?", (result["batch_id"],)).fetchone()
     return {**result, "series": published["series"], "batch": dict(batch), "evidence": evidence,
-            "removed": json.loads(result["removed"])}
+            "removed": json.loads(result["removed"]), "is_current": is_current}
+
+
+def publication_scope(conn, user_id, publication_id):
+    """Resolve the identities needed by an authority check before loading order evidence."""
+    row = conn.execute(f"""SELECT s.shop_id,s.marketplace_id,s.sku,s.source
+        {_VISIBLE_PUBLICATIONS} AND p.publication_id=?""", (user_id, publication_id)).fetchone()
+    return {"target": {field: row[field] for field in TARGET_FIELDS}, "source": row["source"]} if row else None
 
 
 def read_import(conn, user_id, source, shop_id, batch_id, *, after=0, limit=100):

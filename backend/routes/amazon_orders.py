@@ -24,6 +24,23 @@ class SyncError(Exception):
         self.retry_after = retry_after
 
 
+class _FencedSession(requests.Session):
+    def __init__(self, before_send):
+        super().__init__()
+        self.before_send = before_send
+
+    def send(self, request, **kwargs):
+        target = request.url.partition("?")[0]
+        if (request.method, target) == ("POST", LWA_URL):
+            kind = "lwa"
+        elif (request.method, target) == ("GET", ORDERS_URL):
+            kind = "orders"
+        else:
+            raise SyncError("amazon_unexpected_dispatch")
+        self.before_send(kind)
+        return super().send(request, **kwargs)
+
+
 def _request(session, method, url, **kwargs):
     try:
         response = session.request(
@@ -118,7 +135,7 @@ def _order(raw):
     )
 
 
-def fetch_orders(settings, window, *, preflight=False):
+def fetch_orders(settings, window, *, preflight=False, before_send=None):
     credentials = {
         "client_id": settings.AMAZON_LWA_CLIENT_ID.get_secret_value(),
         "client_secret": settings.AMAZON_LWA_CLIENT_SECRET.get_secret_value(),
@@ -129,7 +146,8 @@ def fetch_orders(settings, window, *, preflight=False):
     records = []
     tokens = set()
     pages = 0
-    with requests.Session() as session:
+    session = _FencedSession(before_send) if before_send is not None else requests.Session()
+    with session:
         auth = _request(session, "POST", LWA_URL, data={"grant_type": "refresh_token", **credentials})
         access_token = auth.get("access_token")
         if not isinstance(access_token, str) or not access_token or any(char.isspace() for char in access_token):

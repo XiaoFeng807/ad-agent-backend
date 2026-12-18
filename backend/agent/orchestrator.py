@@ -13,6 +13,7 @@ from backend.agent.multi_window_review import ALERTS, parse_review_goal
 from backend.database import alert_review
 from backend.agent.sub_agent import SubAgent
 from backend.agent.llm_provider import ProviderFactory, create_completion
+from backend.agent.reply_completion import IncompleteReply, ReplyAttempt
 from backend.agent.request_budget import ContextBudgetExceeded, ExecutionStopped, tool_call_fields
 from backend.agent.home_react import (
     EXTRA_READS, FOLLOWUP_PROMPT, FOLLOWUP_TOOLS, HOME_REACT_PROMPT, HOME_TOOLS, HomeReAct, SearchArgs,
@@ -27,7 +28,7 @@ from backend.prompts.knowledge_agent import KNOWLEDGE_AGENT_PROMPT
 from backend.agent.metacognition import get_metacognition
 from backend.agent.intent_detector import intent_from_history
 from backend.agent.blackboard import Blackboard
-from backend.memory.memory_manager import compose_context
+from backend.memory.memory_manager import compose_context, short_term_from_history
 from backend.memory.conversation_memory import MemoryIsolationError, search_conversation_tool, TOOL_DEFINITION
 from backend.observability import add_trace_step, trace_tool_call
 from backend.agent.competition import Competition
@@ -211,7 +212,8 @@ class OrchestratorAgent:
             receipts.extend(diagnosis.receive())
         return receipts
 
-    def _data_agent_reply(self, messages, user_id, trace_id, short_term_context, diagnosis, budget=None):
+    def _data_agent_reply(self, messages, user_id, trace_id, short_term_context, diagnosis, budget=None,
+                          *, reply_gate=None):
         if budget is not None:
             budget.raise_if_blocked()
         if diagnosis and not diagnosis.reserve_call():
@@ -224,7 +226,7 @@ class OrchestratorAgent:
         with call_trace if diagnosis else nullcontext():
             return self.data_agent.chat(
                 messages, user_id, trace_id=trace_id, short_term_context=short_term_context, diagnosis=diagnosis,
-                dispatch_call_id=call_id, parent_call_id=call_id, budget=budget,
+                dispatch_call_id=call_id, parent_call_id=call_id, budget=budget, reply_gate=reply_gate,
             )
 
     def get_optimized_context(self, user_id, *, through_message_id=None, exclude_chat_view_id=None):
@@ -285,12 +287,15 @@ class OrchestratorAgent:
              short_term_context=None, diagnosis=None, through_message_id=None, budget=None,
              conversation_snapshot=None, group_run=None, **kwargs):
         """ReAct 循环 + 自我反思"""
+        reply_gate = kwargs.get("reply_gate")
+        template = reply_gate.template if reply_gate else lambda text: text
         execution = budget.execution if budget is not None else None
         scoped_tools = conversation_snapshot is not None or group_run is not None
         user_msg = self._extract_user_message(messages)
         if (diagnosis is None and kwargs.get("product_evidence_sink") is not None
                 and not settings.DIAGNOSIS_MYSQL_ENABLED):
             from backend.agent import product_evidence_reply
+            from backend.rag import product_spec_fact_reuse
 
             if product_evidence_reply.requested(user_msg):
                 if budget is not None:
@@ -299,26 +304,29 @@ class OrchestratorAgent:
                     user_msg, user_id, save_receipt=kwargs["product_evidence_sink"],
                     check_session=kwargs["product_evidence_session"], trace_id=trace_id,
                     cancelled=lambda: execution is not None and not execution.active(), budget=budget,
+                    reuse_bucket=product_spec_fact_reuse.bucket(
+                        group_run.conversation_id if group_run else None, kwargs.get("product_evidence_view_id"),
+                    ),
                 )
                 if execution is not None and (code := execution.stop_code()):
                     raise ExecutionStopped(code)
-                return reply
+                return template(reply)
         if group_run is not None and execution is not None and not settings.DIAGNOSIS_MYSQL_ENABLED:
             from backend.agent import olist_sales
 
             if olist_sales.requested(user_msg, group_run.product_context) and not kwargs.get("listing_operations"):
-                return olist_sales.run_sales(user_msg, user_id, group_run, self.client, self.model, budget,
-                                            kwargs["group_evidence_sink"])
+                return template(olist_sales.run_sales(user_msg, user_id, group_run, self.client, self.model, budget,
+                                                     kwargs["group_evidence_sink"]))
         if group_run is not None and execution is not None and kwargs.get("listing_operations"):
             from backend.agent.listing_run import run_listing
 
-            return run_listing(user_msg, user_id, group_run, self.client, self.model, budget, trace_id,
-                               kwargs["group_evidence_sink"])
+            return template(run_listing(user_msg, user_id, group_run, self.client, self.model, budget, trace_id,
+                                        kwargs["group_evidence_sink"]))
         detect = self._detect_sensitive(user_msg)
         if detect == "sensitive":
-            return "涉及充值、修改预算等敏感操作，我无法直接执行。建议你前往后台【预算管理】页面手动操作。"
+            return template("涉及充值、修改预算等敏感操作，我无法直接执行。建议你前往后台【预算管理】页面手动操作。")
         if detect == "injection":
-            return "我是智能投放助手，只能回答广告投放相关的问题。"
+            return template("我是智能投放助手，只能回答广告投放相关的问题。")
         weekly_review = bool(group_run and weekly_review_requested(user_msg))
         review, review_goal = False, None
         conditional, goal = False, None
@@ -329,12 +337,12 @@ class OrchestratorAgent:
         if review and review_goal is None:
             add_trace_step(trace_id, "conditional_detail", "clarification_required", role="orchestrator",
                            error_code="review_ambiguous_request", evidence={"executed": False})
-            return ("请明确两条计划的 #编号、等长且不重叠的基准窗和当前窗、"
-                    "《点击率下降复核》的版本，并确认清单确定后才读取入选计划的详情。")
+            return template("请明确两条计划的 #编号、等长且不重叠的基准窗和当前窗、"
+                            "《点击率下降复核》的版本，并确认清单确定后才读取入选计划的详情。")
         if conditional and goal is None and review_goal is None:
             add_trace_step(trace_id, "conditional_detail", "clarification_required", role="orchestrator",
                            error_code="conditional_ambiguous_request", evidence={"executed": False})
-            return "请明确两条计划的 #编号、同一日期窗和 CTR 比较条件，例如「达到 20%」，以便先核验指标再判断是否读取详情。"
+            return template("请明确两条计划的 #编号、同一日期窗和 CTR 比较条件，例如「达到 20%」，以便先核验指标再判断是否读取详情。")
         if (goal or review_goal or weekly_review) and execution is None:
             raise ExecutionStopped("execution_budget_required")
         home_react = HomeReAct(user_id, self.client, execution, trace_id, group_run=group_run,
@@ -444,10 +452,28 @@ class OrchestratorAgent:
             )
             for s in plan_steps:
                 plan_context += "\n  - " + s.get("agent", "?") + ": " + s.get("reason", "")
-        orchestrator_msgs[0]["content"] = (
-            prompt_template.format(memory=memory_text or "暂无历史记录") + plan_context + system_suffix
-        )
+        memory_prompt = prompt_template.format(memory=memory_text or "暂无历史记录")
+        orchestrator_msgs[0]["content"] = memory_prompt + plan_context + system_suffix
         required_system = base_prompt + system_suffix if memory_text or plan_context else None
+
+        def refresh_history(wire_messages):
+            changes = group_run.changed_source_receipts(messages)
+            if not changes:
+                return wire_messages
+            history = list(messages)
+            refreshed = list(wire_messages)
+            for index, content in changes.items():
+                history[index] = {**history[index], "content": content}
+                # The wire list starts with the system message, followed by group history in order.
+                refreshed[index + 1] = {**refreshed[index + 1], "content": content}
+            memory = compose_context(user_id, history, short_term_context=short_term_from_history(history[:-1]))
+            suffix = refreshed[0]["content"].removeprefix(memory_prompt)
+            refreshed[0] = {"role": "system", "content": prompt_template.format(memory=memory or "暂无历史记录") + suffix}
+            return refreshed
+
+        complete_with_history = complete
+        if group_run is not None and group_run.source_receipts and not weekly_review:
+            complete_with_history = partial(complete, refresh_history=refresh_history)
         # 创建共享工作区
         from backend.agent.blackboard import Blackboard
         blackboard = None if diagnosis else Blackboard()
@@ -490,11 +516,12 @@ class OrchestratorAgent:
                     home_react.trace_decision("stop", "model_budget_reserved_for_reply")
                     break
                 previous = home_react.progress_snapshot if home_react else None
-                resp = complete(
+                attempt = ReplyAttempt() if reply_gate else None
+                resp = complete_with_history(
                     step="evidence_followup" if followup else "main", messages=round_messages, tools=round_tools,
-                    temperature=0.1, without_memory=round_system,
+                    temperature=0.1, without_memory=round_system, reply_attempt=attempt,
                 )
-                msg = resp.choices[0].message
+                msg = reply_gate.message(resp, attempt) if reply_gate else resp.choices[0].message
                 if msg.tool_calls:
                     calls = [tool_call_fields(tc) for tc in msg.tool_calls]
                     if home_react and (condition or scoped_tools or followup
@@ -538,10 +565,10 @@ class OrchestratorAgent:
                             if status_plan is not None and len(calls) == 1 and name == DETAIL:
                                 if answer := plan_status_reply(status_plan, result):
                                     home_react.trace_decision("stop", "goal_satisfied")
-                                    return answer
+                                    return template(answer)
                         if independent_review and condition.handoff_status()["status"] == "completed":
                             home_react.trace_decision("stop", "goal_satisfied")
-                            return home_react.finish("", json_only=json_only)
+                            return template(home_react.finish("", json_only=json_only))
                         if not home_react.advance(previous, correctable=correctable, followup=bool(followup)):
                             break
                         continue
@@ -620,11 +647,12 @@ class OrchestratorAgent:
                             break
                         home_react.trace_decision("stop", "model_answer")
                     if used_home_tools or json_only or condition:
-                        return home_react.finish(reply_text, user_msg, json_only=json_only)
-                    return reply_text
+                        return home_react.finish(reply_text, user_msg, json_only=json_only,
+                                                 reply_gate=reply_gate, attempt=attempt)
+                    return reply_gate.model(attempt, reply_text) if reply_gate else reply_text
 
             if independent_review:
-                return home_react.finish("", json_only=json_only)
+                return template(home_react.finish("", json_only=json_only))
 
             if multi_window_review and (remaining := execution.remaining())["model"] <= 1:
                 if code := execution.stop_code():
@@ -633,34 +661,52 @@ class OrchestratorAgent:
                     self._review_final_detail(
                         complete, sub_agent_tools, home_react, execution, remaining, trace_id,
                     )
-                return home_react.finish("", json_only=json_only)
+                return template(home_react.finish("", json_only=json_only))
 
             if condition:
-                return home_react.finish("", json_only=json_only)
+                return template(home_react.finish("", json_only=json_only))
             if home_react and home_react.missing_plans():
-                return home_react.finish_partial_plans(json_only=json_only)
+                return template(home_react.finish_partial_plans(json_only=json_only))
             if home_react and (answer := home_react.finish_plan_statuses(json_only=json_only)):
-                return answer
-            final = complete(
+                return template(answer)
+            attempt = ReplyAttempt() if reply_gate else None
+            final = complete_with_history(
                 step="main_summary", messages=orchestrator_msgs, temperature=0, without_memory=required_system,
+                reply_attempt=attempt,
             )
-            reply_text = final.choices[0].message.content or ""
+            msg = reply_gate.message(final, attempt) if reply_gate else final.choices[0].message
+            reply_text = msg.content or ""
             if used_home_tools or json_only or condition:
-                return home_react.finish(reply_text, user_msg, json_only=json_only)
+                return home_react.finish(reply_text, user_msg, json_only=json_only,
+                                         reply_gate=reply_gate, attempt=attempt)
+            if reply_gate:
+                reply_gate.model(attempt, reply_text)
             # 元认知反思+修正（代码版）
             try:
+                correction = None
                 def llm_reflect(prompt):
+                    nonlocal correction
+                    correction = ReplyAttempt() if reply_gate else None
                     r = complete(
                         step="reflection", optional=True,
                         messages=[{"role": "system", "content": REFLECTION_PROMPT}, {"role": "user", "content": prompt}],
-                        temperature=0, max_tokens=2000
+                        temperature=0, max_tokens=2000, reply_attempt=correction,
                     )
+                    if reply_gate:
+                        updated = reply_gate.message(r, correction)
+                        return reply_gate.validate_model(correction, updated.content)
                     return r.choices[0].message.content or ""
                 # 先用反射 prompt 做一轮自我审核
                 reflect_result = self.meta.reflect(user_msg, self._meta_tools, reply_text, llm_call_fn=llm_reflect)
                 if reflect_result.get("reflection", {}).get("correction_rounds", 0) > 0:
                     reply_text = reflect_result["answer"]
+                    if reply_gate:
+                        if correction is None:
+                            reply_gate.reject()
+                        reply_gate.model(correction, reply_text)
                     print(f"  [Meta] corrected ({reflect_result['reflection']['correction_rounds']} rounds, confidence: {reflect_result['confidence']:.0%})")
+            except (IncompleteReply, ExecutionStopped):
+                raise
             except Exception:
                 pass
 
@@ -672,10 +718,18 @@ class OrchestratorAgent:
                     {"role": "system", "content": QUALITY_SCORE_PROMPT},
                     {"role": "user", "content": "请评分：\n\n" + reply_text}
                 ]
+                # The suffix is optional. Validate its own call without replacing
+                # the selected main answer or borrowing its completion status.
+                score_attempt = ReplyAttempt() if reply_gate else None
                 score_resp = complete(
-                    step="quality_score", optional=True, messages=score_msgs, temperature=0, max_tokens=200
+                    step="quality_score", optional=True, messages=score_msgs, temperature=0, max_tokens=200,
+                    reply_attempt=score_attempt,
                 )
-                score_result = score_resp.choices[0].message.content or ""
+                if reply_gate:
+                    score = reply_gate.message(score_resp, score_attempt)
+                    score_result = reply_gate.validate_model(score_attempt, score.content)
+                else:
+                    score_result = score_resp.choices[0].message.content or ""
                 import json as _json
                 try:
                     parsed = _json.loads(score_result)
@@ -683,6 +737,8 @@ class OrchestratorAgent:
                         quality_text = "\n[质量: 数据{data_score} 完整{completeness_score} 可读{readability_score} 总分{total}]".format(**parsed)
                 except:
                     pass
+            except ExecutionStopped:
+                raise
             except Exception:
                 pass
 
@@ -691,13 +747,15 @@ class OrchestratorAgent:
                 return reply_text + quality_text + trace_text
             return reply_text
 
+        except IncompleteReply:
+            raise
         except ContextBudgetExceeded:
             if home_react:
                 home_react.trace_decision("stop", "context_budget_exceeded")
             if condition:
-                return home_react.finish("", json_only=json_only)
+                return template(home_react.finish("", json_only=json_only))
             if home_react and home_react.missing_plans() and used_home_tools:
-                return home_react.finish_partial_plans(json_only=json_only)
+                return template(home_react.finish_partial_plans(json_only=json_only))
             raise
         except ExecutionStopped as error:
             if home_react and home_react.stop_reason != error.code:
@@ -711,8 +769,9 @@ class OrchestratorAgent:
             if condition or used_home_tools or scoped_tools:
                 raise _ReplyFallbackFailed("home_react_reply_failed") from e
             try:
-                return self._data_agent_reply(messages, user_id, trace_id, short_term_context, diagnosis, budget)
-            except (ContextBudgetExceeded, ExecutionStopped):
+                return self._data_agent_reply(messages, user_id, trace_id, short_term_context, diagnosis, budget,
+                                              reply_gate=reply_gate)
+            except (ContextBudgetExceeded, ExecutionStopped, IncompleteReply):
                 raise
             except Exception as fallback_error:
                 if raise_on_error:
@@ -779,14 +838,20 @@ class OrchestratorAgent:
                     short_term_context=None, diagnosis=None, budget=None, **kwargs):
         """流式聊天"""
         trace_id = kwargs.get("trace_id")
+        reply_gate = kwargs.get("reply_gate")
         if isinstance(diagnosis, NaturalDiagnosis):
             execution = NaturalDiagnosisExecution(user_id, trace_id, diagnosis)
-            yield json.dumps(execution.run(self.provider, self.model, budget,
-                                           self._extract_user_message(messages)), ensure_ascii=False)
+            event = execution.run(self.provider, self.model, budget, self._extract_user_message(messages))
+            if reply_gate:
+                reply_gate.template(event["content"])
+            yield json.dumps(event, ensure_ascii=False)
             yield json.dumps({"type": "done"})
             return
         if diagnosis:
             diagnosis = DiagnosisExecution(diagnosis, trace_id)
+            # Only reply_event() supplies the visible answer here. The return
+            # value of chat() is discarded, so it must not trigger a draft retry.
+            kwargs.pop("reply_gate", None)
             try:
                 self.chat(messages, user_id, raise_on_error=True, short_term_context=short_term_context,
                           diagnosis=diagnosis, budget=budget, **kwargs)
@@ -795,7 +860,10 @@ class OrchestratorAgent:
             except Exception:
                 self._data_agent_reply(messages, user_id, trace_id, short_term_context, diagnosis, budget)
             self._receive_diagnosis_evidence(diagnosis, user_id)
-            yield json.dumps(diagnosis.reply_event(), ensure_ascii=False)
+            event = diagnosis.reply_event()
+            if reply_gate:
+                reply_gate.template(event["content"])
+            yield json.dumps(event, ensure_ascii=False)
             yield json.dumps({"type": "done"})
             return
         try:
@@ -811,7 +879,7 @@ class OrchestratorAgent:
                 event["group_evidence"] = group_evidence
             yield json.dumps(event, ensure_ascii=False)
             yield json.dumps({"type": "done"})
-        except (_ReplyFallbackFailed, ContextBudgetExceeded, ExecutionStopped):
+        except (_ReplyFallbackFailed, ContextBudgetExceeded, ExecutionStopped, IncompleteReply):
             raise
         except Exception as e:
             if (kwargs.get("conversation_snapshot") is not None or kwargs.get("group_run") is not None
@@ -825,7 +893,7 @@ class OrchestratorAgent:
             if raise_on_error:
                 with closing(self.data_agent.chat_stream(
                     messages, user_id, trace_id=trace_id, raise_on_error=True,
-                    short_term_context=short_term_context, budget=budget,
+                    short_term_context=short_term_context, budget=budget, reply_gate=reply_gate,
                 )) as stream:
                     for text in stream:
                         yield json.dumps({"type": "text", "content": text}, ensure_ascii=False)

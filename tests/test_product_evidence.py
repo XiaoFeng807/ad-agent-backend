@@ -305,15 +305,22 @@ class ProductEvidenceTests(unittest.TestCase):
         self.assertEqual(self.original(chunk_id, self.owner).status_code, 404)
         self.assertEqual(self.original(chunk_id, self.other).status_code, 200)
 
-    def chat_trace(self, message=CHAT, headers=None):
+    def chat_trace(self, message=CHAT, headers=None, *, session_revoked=False):
         response = self.client.post("/api/chat/stream", headers=headers or self.owner, json={"message": message})
         events = [json.loads(line[6:]) for line in response.raise_for_status().text.splitlines()
                   if line.startswith("data: ")]
-        self.assertEqual(events[-1]["type"], "done", events)
+        if session_revoked:
+            self.assertEqual((events[-1]["type"], events[-1].get("error_code")),
+                             ("error", "chat_session_invalid"), events)
+            self.assertFalse(any(event["type"] == "text" for event in events), events)
+        else:
+            self.assertEqual(events[-1]["type"], "done", events)
         trace_id = events[-1]["trace_id"]
         steps = observability.get_trace(trace_id)["steps"]
         step, = [s["evidence"] for s in steps
                  if s["action"] == "chat_retrieval"]
+        if session_revoked:
+            return "", step, trace_id
         commit, = [s["evidence"] for s in steps if s["action"] == "save_reply"]
         self.assertEqual(commit["final_citation_ids"], step.get("citation_ids", []))
         answer, = [event["content"] for event in events if event["type"] == "text"]
@@ -708,10 +715,12 @@ class ProductEvidenceTests(unittest.TestCase):
                 queries.clear()
                 with ThreadPoolExecutor(2) as executor:
                     # Occupy the slot using an unrelated, authorized SKU.
-                    first = executor.submit(self.chat_trace, CHAT.replace("METRO-500", "METRO-750"))
+                    session_revoked = change == "session"
+                    first = executor.submit(self.chat_trace, CHAT.replace("METRO-500", "METRO-750"),
+                                            session_revoked=session_revoked)
                     try:
                         self.assertTrue(started.wait(3))
-                        waiting = executor.submit(self.chat_trace)
+                        waiting = executor.submit(self.chat_trace, session_revoked=session_revoked)
                         self.await_pending(queue)
                         if change == "version":
                             self.activate(conn, "v2")

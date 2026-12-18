@@ -64,6 +64,9 @@ def fixture_server(folder):
             request_id = dict(scope["headers"]).get(b"x-request-id", b"").decode()
             path = scope["path"]
             stream = path.endswith("/events") and "/background-inspections/" in path and scope["method"] == "GET"
+            if stream:
+                from backend.routes.inspection_progress import register_cycle
+                register_cycle(scope, receive, send)
 
             async def observe_receive():
                 message = await receive()
@@ -116,7 +119,8 @@ def fixture_worker(folder, mode):
     def execute(job, provider):
         nonlocal active
         active = job
-        write(folder / f"claim-{job['generation']}.json", job)
+        # Only the durable claim crosses processes. Execution keeps the live health reporter.
+        write(folder / f"claim-{job['generation']}.json", {k: v for k, v in job.items() if k != "_health_reporter"})
         return original_execute(job, provider)
 
     def record(event, **fields):
@@ -149,10 +153,10 @@ def fixture_worker(folder, mode):
             hold_for_kill()
         return artifact
 
-    def validate(conn, job):
+    def validate(conn, job, *, permission=None):
         if mode == "resume" and not (folder / "held-resume").exists():
             hold(folder, "resume")
-        return original_validate(conn, job)
+        return original_validate(conn, job, permission=permission)
 
     provider = fixed_provider(record)
     trace_file = "contender-traces.jsonl" if mode == "contender" else "executor-traces.jsonl"
@@ -331,6 +335,21 @@ def run_case(root, case, seed_db, password):
                 return False
         wait_for(healthy, "both Envoys and the API", 60)
         with child("worker", folder, env, mode=case, label="worker-1") as worker:
+            from backend.database import database, inspection_worker_health as health
+
+            def worker_ready():
+                if worker.poll() is not None:
+                    raise AssertionError(f"Worker exited before registration: {folder / 'worker-1.log'}")
+                with closing(database.get_db(read_only=True)) as conn:
+                    try:
+                        health.require(conn, health.ORDINARY)
+                    except health.WorkerUnavailable:
+                        return False
+                    return True
+
+            # The fixture parent imported settings for the seed, before this case was copied.
+            with patch.object(database.settings, "DIAGNOSIS_SANDBOX_DB_PATH", str(db.resolve())):
+                wait_for(worker_ready, "registered ordinary inspection worker")
             if case == "reconnect":
                 with (folder / "browser.log").open("wb") as log:
                     subprocess.run(["node", "tests/storepilot_g3_browser.cjs", str(folder)],

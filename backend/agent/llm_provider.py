@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from uuid import uuid4
 from backend.config.config import settings
 from backend.agent.fault_tolerance import TIMEOUT_CONFIG
+from backend.agent.reply_completion import ReplyContract
 from backend.observability import add_trace_step
 
 
@@ -30,6 +31,19 @@ class LLMProvider(ABC):
     def name(self):
         """Provider 名称"""
         pass
+
+
+class LocalInspectionReceiver(ABC):
+    """Explicit offline endpoint for the guarded inspection handoff."""
+
+    @abstractmethod
+    def receive(self, **payload):
+        """Receive the request locally and return a callable for the result.
+
+        This entry point must complete without waiting or performing I/O.
+        The result callable runs after the storage transaction is closed.
+        """
+        raise NotImplementedError
 
 
 # ==================== OpenAI 兼容适配器 ====================
@@ -69,7 +83,8 @@ class _NonThinkingChat:
 
 
 def create_completion(provider, budget, *, role, step, without_memory=None,
-                      optional=False, preflight=False, sdk_max_retries=None, authorize_dispatch=None, **payload):
+                      optional=False, preflight=False, sdk_max_retries=None, authorize_dispatch=None,
+                      refresh_history=None, handoff=None, confirm_receipt=None, reply_attempt=None, **payload):
     """Prepare the request, then let the caller authorize its handoff to the SDK."""
     from backend.agent.request_budget import ChatSessionInvalid, ExecutionStopped
 
@@ -83,12 +98,13 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
     if (sdk_max_retries is not None and isinstance(provider, _OpenAICompatibleProvider)
             and provider._client.max_retries != sdk_max_retries):
         completions = provider._client.with_options(max_retries=sdk_max_retries).chat.completions
+    dispatch_input = payload.copy() if refresh_history is not None and not preflight else None
+    budget_options = dict(role=role, step=step, without_memory=without_memory, optional=optional, preflight=preflight)
     if budget is not None:
-        payload = budget.prepare(payload, role=role, step=step, without_memory=without_memory,
-                                 optional=optional, preflight=preflight)
+        payload = budget.prepare(payload, **budget_options)
     if preflight:
         return None
-    sdk_create = completions.create
+    sdk_create = completions.create if handoff is None else None
     if execution is not None:
         if not execution.reserve("model", keep=int(role != "orchestrator")):
             raise ExecutionStopped(execution.stop_code() or "model_budget_exhausted")
@@ -108,7 +124,19 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
     try:
         if execution is not None:
             execution.require_session(budget.trace_id, "sdk_dispatch", **link)
-        response = sdk_create(**payload)
+        if dispatch_input is not None:
+            messages = refresh_history(dispatch_input["messages"])
+            if messages is not dispatch_input["messages"]:
+                dispatch_input["messages"] = messages
+                if "timeout" in payload:
+                    dispatch_input["timeout"] = payload["timeout"]
+                payload = budget.prepare(dispatch_input, **budget_options) if budget is not None else dispatch_input
+        if reply_attempt is not None:
+            reply_attempt.bind(provider, call_id if execution is not None else uuid4().hex,
+                               stream=bool(payload.get("stream")))
+        response = sdk_create(**payload) if handoff is None else handoff(completions, payload)
+        if confirm_receipt is not None:
+            confirm_receipt()
     except ChatSessionInvalid as error:
         if execution is not None:
             add_trace_step(budget.trace_id, "model_result", step, status="error", error_code=error.code, **link)
@@ -133,6 +161,7 @@ def create_completion(provider, budget, *, role, step, without_memory=None,
 
 
 class _OpenAICompatibleProvider(LLMProvider):
+    reply_contract = ReplyContract.REQUIRE_STOP
     _disable_thinking = False
     _supports_tool_choice_none = True
 
@@ -220,6 +249,7 @@ class _MockCompletions:
 
 class MockProvider(LLMProvider):
     """Mock 适配器：不调 API，返回固定回复（用于测试）"""
+    reply_contract = ReplyContract.REQUIRE_STOP
     
     def __init__(self, config=None):
         self._model = "mock"

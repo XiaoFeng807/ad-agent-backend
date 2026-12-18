@@ -6,6 +6,7 @@ from functools import partial
 from backend.agent.agent import Agent
 from backend.agent.diagnosis import DIAGNOSIS_TOOLS, diagnosis_tool_error
 from backend.agent.llm_provider import create_completion
+from backend.agent.reply_completion import ReplyAttempt
 from backend.agent.home_react import scoped_read
 from backend.agent.request_budget import ContextBudgetExceeded, tool_call_fields
 from backend.agent.tool_registry import ToolRegistry
@@ -151,11 +152,15 @@ class SubAgent(Agent):
         all_tools = base_tools + [call_peer_tool] if self.peers else base_tools
         complete = partial(create_completion, self.client, budget, model=self.model,
                            role=self.name, without_memory=required_system)
+        # Only the synchronous answer fallback owns the outer reply. An ordinary
+        # delegation or diagnostic handoff is intermediate evidence.
+        reply_gate = kwargs.get("reply_gate")
+        attempt = ReplyAttempt() if reply_gate else None
         resp = complete(
             step="sub_agent", messages=payload,
-            tools=all_tools if all_tools else None
+            tools=all_tools if all_tools else None, reply_attempt=attempt,
         )
-        msg = resp.choices[0].message
+        msg = reply_gate.message(resp, attempt) if reply_gate else resp.choices[0].message
         execution = budget.execution if budget is not None else None
         if msg.tool_calls:
             from backend.memory.memory_manager import add_fact
@@ -217,20 +222,24 @@ class SubAgent(Agent):
                     "role": "tool", "tool_call_id": call_id,
                     "content": json.dumps(result, ensure_ascii=False)
                 })
+            attempt = ReplyAttempt() if reply_gate else None
             final = complete(
-                step="sub_agent_summary", messages=payload, temperature=0
+                step="sub_agent_summary", messages=payload, temperature=0, reply_attempt=attempt
             )
-            result_text = final.choices[0].message.content or ""
+            summary = reply_gate.message(final, attempt) if reply_gate else final.choices[0].message
+            result_text = summary.content or ""
             result_text = re.sub(r'<invoke name="[^"]+">.*?</invoke>', '', result_text, flags=re.DOTALL)
             result_text = re.sub(r'<tool_calls>.*?</tool_calls>', '', result_text, flags=re.DOTALL)
             result_text = re.sub(r'<parameter[^>]*>.*?</parameter>', '', result_text, flags=re.DOTALL)
             result_text = re.sub(r'\\n{3,}', '\\n\\n', result_text).strip()
-            return result_text
+            return reply_gate.model(attempt, result_text) if reply_gate else result_text
         msg_content = msg.content or ""
         msg_content = re.sub(r'<invoke name="[^"]+">.*?</invoke>', '', msg_content, flags=re.DOTALL)
+        if reply_gate:
+            msg_content = re.sub(r'<tool_calls>.*?</tool_calls>', '', msg_content, flags=re.DOTALL)
         msg_content = re.sub(r'<parameter[^>]*>.*?</parameter>', '', msg_content, flags=re.DOTALL)
         msg_content = re.sub(r'\\n{3,}', '\\n\\n', msg_content).strip()
-        return msg_content
+        return reply_gate.model(attempt, msg_content) if reply_gate else msg_content
 
 
 

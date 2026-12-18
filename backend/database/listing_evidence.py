@@ -159,6 +159,13 @@ def publication_report_basis(report, artifact_id):
             "evidence_sha256": listings._digest(report)}
 
 
+def missing_report_dates(report):
+    if report["coverage"]:
+        return sorted({day for row in report["coverage"] for day in row["missing_dates"]})
+    first, last = map(date.fromisoformat, report["window"])
+    return [(first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1)]
+
+
 def complete_sales(sales):
     return sales is not None and all(sales[window]["units"] is not None for window in ("baseline", "current"))
 
